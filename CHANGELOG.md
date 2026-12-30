@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-30
+
 ### Added
 - Initial MVP implementation of **LDAPForge** — stateless Web-UI (Go + embedded React/TypeScript SPA) for Samba AD and OpenLDAP administration.
 - Pluggable `DirectoryDriver` architecture with **Samba AD** (`unicodePwd` UTF-16LE over mandatory TLS, UAC flags, `pwdLastSet`, FILETIME `accountExpires`, lockout detection & unlock, `objectSid`, `LDAP_MATCHING_RULE_IN_CHAIN`, OU tree) and **OpenLDAP** (`inetOrgPerson`, RFC 3062 Password Modify, `groupOfNames` + `posixGroup`, `ppolicy` lock/unlock) drivers.
@@ -17,3 +19,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Structured JSON audit logging to `stdout` (with automatic password redaction), `/healthz` + `/readyz` probes, native `--healthcheck` CLI probe for distroless containers, and opt-in Prometheus `/metrics` (`METRICS_ENABLED=false` by default).
 - English (`EN`) and Russian (`RU`) i18n dictionaries.
 - Multi-stage cross-compiling `Dockerfile` (`gcr.io/distroless/static-debian12:nonroot`, `linux/amd64` + `linux/arm64`), Kubernetes Helm chart (`deploy/helm/ldapforge`), standalone Docker Compose example, deterministic dev/integration test bench (`deploy/dev/`), and Woodpecker CI pipeline (`.woodpecker/build.yaml`).
+
+[Unreleased]: https://github.com/tkushnir/ldapforge/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/tkushnir/ldapforge/releases/tag/v0.1.0
