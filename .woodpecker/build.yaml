@@ -161,9 +161,40 @@ steps:
     when:
       - event: tag
         ref: refs/tags/v*
+        evaluate: 'CI_FORGE_TYPE == "github" && CI_REPO == "tkushnir/ldapforge"'
     settings:
       <<: *docker_settings
       username: timophey73
       password:
         from_secret: docker_password
       dry_run: false
+
+  - name: sync github
+    image: alpine:3.21
+    when:
+      - event: [push, manual]
+        branch: main
+        evaluate: 'CI_FORGE_TYPE == "gitea" && CI_REPO == "common/ldapforge"'
+    environment:
+      GITHUB_DEPLOY_KEY:
+        from_secret: github_deploy_key
+    commands:
+      - |
+        set -eu
+        if [ -z "$${GITHUB_DEPLOY_KEY:-}" ]; then
+          echo "ERROR: Woodpecker secret 'github_deploy_key' is not configured." >&2
+          exit 1
+        fi
+        apk add --no-cache git openssh-client ca-certificates >/dev/null
+        umask 077
+        SSH_DIR="/tmp/github-ssh"
+        mkdir -p "$$SSH_DIR"
+        printf '%s\n' "$$GITHUB_DEPLOY_KEY" | tr -d '\r' > "$$SSH_DIR/deploy_key"
+        chmod 600 "$$SSH_DIR/deploy_key"
+        printf '%s\n' "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$$SSH_DIR/known_hosts"
+        trap 'rm -rf "$$SSH_DIR" /tmp/sync.git' EXIT
+
+        TARGET_BRANCH="$${CI_COMMIT_BRANCH:-main}"
+        GIT_TERMINAL_PROMPT=0 git clone --bare --single-branch --branch "$$TARGET_BRANCH" "$$CI_REPO_CLONE_URL" /tmp/sync.git
+        GIT_SSH_COMMAND="ssh -i $$SSH_DIR/deploy_key -o IdentitiesOnly=yes -o HostKeyAlgorithms=ssh-ed25519 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$$SSH_DIR/known_hosts" \
+          git -C /tmp/sync.git push git@github.com:tkushnir/ldapforge.git "$${CI_COMMIT_SHA}:refs/heads/main"
