@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-30
+
+### Fixed
+- Wrapped long LDAP Distinguished Names cleanly inside the User **Danger Zone** (Archive OU checkbox), object headers, error banners, and confirmation dialogs via a dedicated `DnText` component (`<wbr />` after unescaped RDN commas with `[overflow-wrap:anywhere]` fallback) so DNs never overflow their containers.
+- Loaded both **Users** and **Groups** queries for the active OU on the **OU Tree** page regardless of which tab is selected, fixing stale `0` counts when switching between OU nodes (with loading `…` and error states).
+
 ## [0.1.0] - 2026-12-30
 
 ### Added
@@ -20,5 +26,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - English (`EN`) and Russian (`RU`) i18n dictionaries.
 - Multi-stage cross-compiling `Dockerfile` (`gcr.io/distroless/static-debian12:nonroot`, `linux/amd64` + `linux/arm64`), Kubernetes Helm chart (`deploy/helm/ldapforge`), standalone Docker Compose example, deterministic dev/integration test bench (`deploy/dev/`), and Woodpecker CI pipeline (`.woodpecker/build.yaml`).
 
-[Unreleased]: https://github.com/tkushnir/ldapforge/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/tkushnir/ldapforge/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/tkushnir/ldapforge/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/tkushnir/ldapforge/releases/tag/v0.1.0

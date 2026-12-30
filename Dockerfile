@@ -15,7 +15,7 @@ WORKDIR /src
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 ARG CI_COMMIT_TAG=""
-ARG PRG_VERSION="0.1.0"
+ARG PRG_VERSION="0.1.1"
 ARG CI_PIPELINE_NUMBER=""
 ARG COMMIT="none"
 ARG BUILD_DATE="unknown"
@@ -43,7 +43,7 @@ RUN if [ -n "$CI_COMMIT_TAG" ]; then \
 # Stage 3: Minimal non-root runtime image with native Go --healthcheck
 FROM gcr.io/distroless/static-debian12:nonroot
 
-ARG PRG_VERSION="0.1.0"
+ARG PRG_VERSION="0.1.1"
 
 LABEL org.opencontainers.image.title="ldapforge" \
       org.opencontainers.image.description="Stateless Web-UI for Samba AD and OpenLDAP administration" \
