@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-30
+
+### Added
+- Configurable multi-DC failover strategy `ldap.failover_mode` (`LDAP_FAILOVER_MODE`, Helm `config.ldap.failoverMode`) defaulting to `priority` (ordered failover preserving read-your-own-writes across multi-master clusters) with opt-in `round_robin`.
+- Optional `posix.nis_domain` (`POSIX_NIS_DOMAIN`, Helm `config.posix.nisDomain`) to write `msSFU30NisDomain` alongside RFC2307 POSIX attributes in the Samba AD driver.
+- **POSIX (UID/GID)** column and **With POSIX / Without POSIX** filter on the **Users** page when `posix.mode: rfc2307` is enabled (respecting RBAC field visibility).
+- Shared `Pagination` component with page numbers and page-size selector (`25` / `50` / `100`) on **Groups**, **OU Tree** (both Users and Groups tabs), and **Users** pages.
+
+### Fixed
+- Eliminated `404 directory object not found` and stale read-after-write errors in multi-DC clusters by reusing a single LDAP connection across write+read-back and compound operations (`CreateUser`, `UpdateUser`, `DisableUser`, `DeleteUser`, `CreateGroup`, `UpdateGroup`, `DeleteGroup`, plus OpenLDAP `SetUserFlags`, `AddGroupMember`, `RemoveGroupMember`) and pinning direct-bind verification to the resolved controller URL.
+- Scoped POSIX `gidNumber` uniqueness checks and next-free allocation strictly to group objectClasses (and `uidNumber` to non-computer users) so RFC2307 users sharing a primary `gidNumber` no longer falsely block group creation or updates with `409 Conflict`.
+- Preserved detailed LDAP diagnostics on `LDAPResultEntryAlreadyExists` (code 68), including Samba AD lookup of conflicting `sAMAccountName` / DN objects (reporting the conflicting object kind and DN).
+- Removed the hidden 200-entry backend truncation in `GET /api/v1/users` and `GET /api/v1/groups` so directories with >200 users or groups paginate completely and Dashboard status counts remain accurate.
+
 ## [0.1.1] - 2026-12-30
 
 ### Fixed
@@ -26,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - English (`EN`) and Russian (`RU`) i18n dictionaries.
 - Multi-stage cross-compiling `Dockerfile` (`gcr.io/distroless/static-debian12:nonroot`, `linux/amd64` + `linux/arm64`), Kubernetes Helm chart (`deploy/helm/ldapforge`), standalone Docker Compose example, deterministic dev/integration test bench (`deploy/dev/`), and Woodpecker CI pipeline (`.woodpecker/build.yaml`).
 
-[Unreleased]: https://github.com/tkushnir/ldapforge/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/tkushnir/ldapforge/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/tkushnir/ldapforge/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/tkushnir/ldapforge/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/tkushnir/ldapforge/releases/tag/v0.1.0
