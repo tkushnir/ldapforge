@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-30
+
+### Added
+- Optional POSIX **User Private Group (UPG)** mode (`posix.user_private_group` / `POSIX_USER_PRIVATE_GROUP`, Helm `config.posix.userPrivateGroup`) setting `gidNumber = uidNumber` for newly created POSIX users without creating duplicate AD groups (designed for Linux hosts running SSSD with `auto_private_groups = hybrid` or `true`).
+- Per-user `user_private_group` override in `POST /api/v1/users`, exposed `directory.posix.user_private_group` and `default_gid` via `/api/v1/me`, **User Private Group (`GID = UID`)** checkbox on the Create User page, **`= UID`** shortcut on the User Detail page, and `UPG (GID=UID)` badge on the Dashboard.
+- Cross-type POSIX ID collision protection (`AllocateNextPOSIXIDExcluding`) ensuring UPG user `uidNumber` allocation and validation avoid existing group `gidNumber` values (and group GID auto-allocation avoids existing user `uidNumber` values when UPG mode is enabled), plus a startup warning if `uid_min..uid_max` and `gid_min..gid_max` overlap.
+- Comprehensive **POSIX / RFC2307 & User Private Groups (SSSD)** documentation in `docs/CONFIGURATION.md` explaining AD/Samba AD `sAMAccountName` uniqueness constraints, SSSD `auto_private_groups = hybrid / true` setup, disjoint UID/GID allocation ranges, and Winbind notes.
+
+### Fixed
+- Added `[overflow-wrap:anywhere]` to error alerts on Create User and Create Group modals so long LDAP DNs inside conflict diagnostics wrap cleanly.
+
 ## [0.1.2] - 2026-12-30
 
 ### Added
@@ -40,7 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - English (`EN`) and Russian (`RU`) i18n dictionaries.
 - Multi-stage cross-compiling `Dockerfile` (`gcr.io/distroless/static-debian12:nonroot`, `linux/amd64` + `linux/arm64`), Kubernetes Helm chart (`deploy/helm/ldapforge`), standalone Docker Compose example, deterministic dev/integration test bench (`deploy/dev/`), and Woodpecker CI pipeline (`.woodpecker/build.yaml`).
 
-[Unreleased]: https://github.com/tkushnir/ldapforge/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/tkushnir/ldapforge/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/tkushnir/ldapforge/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/tkushnir/ldapforge/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/tkushnir/ldapforge/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/tkushnir/ldapforge/releases/tag/v0.1.0
