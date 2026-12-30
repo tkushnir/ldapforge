@@ -1,0 +1,142 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "ldapforge.fullname" . }}
+  labels:
+    {{- include "ldapforge.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "ldapforge.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if not .Values.secrets.existingSecret }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "ldapforge.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "ldapforge.serviceAccountName" . }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: ldapforge
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "--config=/etc/ldapforge/config/config.yaml"
+            {{- if .Values.rolesYAML }}
+            - "--roles=/etc/ldapforge/config/roles.yaml"
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+            {{- end }}
+          env:
+            - name: LDAP_BIND_PASSWORD_FILE
+              value: "/etc/ldapforge/secrets/{{ .Values.secrets.bindPasswordKey }}"
+            - name: SESSION_SECRET_FILE
+              value: "/etc/ldapforge/secrets/{{ .Values.secrets.sessionSecretKey }}"
+            {{- if .Values.config.auth.oidcEnabled }}
+            - name: OIDC_CLIENT_SECRET_FILE
+              value: "/etc/ldapforge/secrets/{{ .Values.secrets.oidcClientSecretKey }}"
+            {{- end }}
+            {{- if not .Values.rolesYAML }}
+            {{- if .Values.roleGroups.admin }}
+            - name: ROLE_ADMIN_GROUPS
+              value: {{ join "," .Values.roleGroups.admin | quote }}
+            {{- end }}
+            {{- if .Values.roleGroups.helpdesk }}
+            - name: ROLE_HELPDESK_GROUPS
+              value: {{ join "," .Values.roleGroups.helpdesk | quote }}
+            {{- end }}
+            {{- if .Values.roleGroups.readonly }}
+            - name: ROLE_READONLY_GROUPS
+              value: {{ join "," .Values.roleGroups.readonly | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/ldapforge/config
+              readOnly: true
+            - name: secrets
+              mountPath: /etc/ldapforge/secrets
+              readOnly: true
+            {{- if or .Values.tls.existingCAConfigMap .Values.tls.existingCASecret .Values.tls.caCertPEM }}
+            - name: ca-cert
+              mountPath: /etc/ldapforge/ca
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "ldapforge.fullname" . }}-config
+        - name: secrets
+          secret:
+            secretName: {{ include "ldapforge.secretName" . }}
+        {{- if .Values.tls.existingCASecret }}
+        - name: ca-cert
+          secret:
+            secretName: {{ .Values.tls.existingCASecret }}
+        {{- else if .Values.tls.existingCAConfigMap }}
+        - name: ca-cert
+          configMap:
+            name: {{ .Values.tls.existingCAConfigMap }}
+        {{- else if .Values.tls.caCertPEM }}
+        - name: ca-cert
+          configMap:
+            name: {{ include "ldapforge.fullname" . }}-config
+            items:
+              - key: {{ .Values.tls.caKey }}
+                path: {{ .Values.tls.caKey }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

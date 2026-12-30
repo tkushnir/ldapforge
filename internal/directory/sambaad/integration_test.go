@@ -1,0 +1,221 @@
+//go:build integration
+
+package sambaad_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/tkushnir/ldapforge/internal/config"
+	"github.com/tkushnir/ldapforge/internal/directory"
+	_ "github.com/tkushnir/ldapforge/internal/directory/sambaad"
+)
+
+func loadSambaDriver(t *testing.T, url string, allowInsecure bool) directory.DirectoryDriver {
+	t.Helper()
+	caPath := os.Getenv("SAMBA_AD_CA_CERT")
+	if caPath == "" {
+		caPath = os.Getenv("INTEGRATION_CA_CERT")
+	}
+	if caPath == "" {
+		caPath = filepath.Join("..", "..", "..", "deploy", "dev", "certs", "generated", "ca.crt")
+	}
+	caPEM, err := os.ReadFile(caPath)
+	if err != nil {
+		t.Fatalf("read dev CA %q: %v (run make dev-up first)", caPath, err)
+	}
+	cfg := &config.Config{
+		LDAP: config.LDAPConfig{
+			Driver:        config.DriverSambaAD,
+			URLs:          []string{url},
+			AllowInsecure: allowInsecure,
+			LoadedCAPEM:   caPEM,
+			BaseDN:        "DC=lab,DC=local",
+			BindDN:        "CN=svc-ldapforge,CN=Users,DC=lab,DC=local",
+			BindPassword:  "SvcPass123!",
+			UserBaseDN:    "OU=Employees,DC=lab,DC=local",
+			GroupBaseDN:   "OU=Groups,DC=lab,DC=local",
+			UPNDomain:     "lab.local",
+			Timeout:       10 * time.Second,
+			PageSize:      500,
+		},
+		POSIX: config.POSIXConfig{
+			Mode:            config.POSIXModeRFC2307,
+			AutoAllocate:    true,
+			UIDMin:          10000,
+			UIDMax:          60000,
+			GIDMin:          10000,
+			GIDMax:          60000,
+			DefaultGID:      10000,
+			DefaultShell:    "/bin/bash",
+			HomeDirTemplate: "/home/{{.Username}}",
+		},
+		Guardrails: config.GuardrailsConfig{
+			ArchiveOU: "OU=Disabled,DC=lab,DC=local",
+		},
+	}
+	drv, err := directory.NewDriver(cfg)
+	if err != nil {
+		t.Fatalf("NewDriver: %v", err)
+	}
+	return drv
+}
+
+func TestSambaADLiveIntegration(t *testing.T) {
+	ctx := context.Background()
+	url := os.Getenv("SAMBA_AD_LDAPS_URL")
+	if url == "" {
+		url = "ldaps://localhost:1636"
+	}
+	drv := loadSambaDriver(t, url, false)
+
+	// 1. Ping over strict LDAPS with custom CA
+	if err := drv.Ping(ctx); err != nil {
+		t.Fatalf("Ping failed: %v", err)
+	}
+
+	// 2. Direct LDAP authentication (valid & invalid)
+	ident, err := drv.AuthenticateUser(ctx, "adminuser", "AdminPass123!")
+	if err != nil {
+		t.Fatalf("AuthenticateUser(adminuser) failed: %v", err)
+	}
+	if ident.Username != "adminuser" || len(ident.Groups) == 0 {
+		t.Fatalf("unexpected identity: %+v", ident)
+	}
+	if _, err := drv.AuthenticateUser(ctx, "adminuser", "WrongPass999!"); !errors.Is(err, directory.ErrInvalidCredentials) {
+		t.Fatalf("expected ErrInvalidCredentials, got %v", err)
+	}
+
+	// 3. Enforce TLS refusal on plain LDAP password reset
+	plainURL := os.Getenv("SAMBA_AD_PLAIN_URL")
+	if plainURL == "" {
+		plainURL = "ldap://localhost:1389"
+	}
+	plainDrv := loadSambaDriver(t, plainURL, true)
+	if err := plainDrv.SetPassword(ctx, "CN=alice,OU=Employees,DC=lab,DC=local", "AnotherStrongPass99!", false); !errors.Is(err, directory.ErrTLSRequired) {
+		t.Fatalf("expected ErrTLSRequired over plain ldap://, got %v", err)
+	}
+
+	// 4. OU Tree CRUD
+	ouNode, err := drv.CreateOU(ctx, "OU=Employees,DC=lab,DC=local", "IntTestOU", "Temporary test OU")
+	if err != nil {
+		t.Fatalf("CreateOU failed: %v", err)
+	}
+	renamedDN, err := drv.RenameOU(ctx, ouNode.DN, "IntTestOU2")
+	if err != nil {
+		t.Fatalf("RenameOU failed: %v", err)
+	}
+	defer func() { _ = drv.DeleteOU(ctx, renamedDN) }()
+
+	// 5. User CRUD + unicodePwd + RFC2307 auto UID + duplicate UID rejection
+	created, err := drv.CreateUser(ctx, directory.CreateUserInput{
+		Username:           "inttestuser",
+		DisplayName:        "Integration Test User",
+		GivenName:          "Int",
+		Surname:            "Tester",
+		Email:              "inttest@lab.local",
+		TargetOU:           renamedDN,
+		Password:           "Str0ng!IntTestPass",
+		MustChangePassword: false,
+		AutoAllocatePOSIX:  true,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser failed: %v", err)
+	}
+	defer func() { _ = drv.DeleteUser(ctx, created.DN) }()
+
+	if !created.Enabled || created.POSIX == nil || created.POSIX.UIDNumber == nil {
+		t.Fatalf("expected enabled user with auto-allocated POSIX UID, got %+v", created)
+	}
+
+	// Verify the created user can actually authenticate with the unicodePwd we just set!
+	if _, err := drv.AuthenticateUser(ctx, "inttestuser", "Str0ng!IntTestPass"); err != nil {
+		t.Fatalf("newly created AD user failed to bind with unicodePwd: %v", err)
+	}
+
+	// Verify duplicate POSIX uidNumber is rejected
+	dupUID := *created.POSIX.UIDNumber
+	_, err = drv.CreateUser(ctx, directory.CreateUserInput{
+		Username: "dupuiduser",
+		TargetOU: renamedDN,
+		Password: "Str0ng!IntTestPass",
+		POSIX:    &directory.POSIXUser{UIDNumber: &dupUID},
+	})
+	if !errors.Is(err, directory.ErrDuplicatePOSIXID) {
+		t.Fatalf("expected ErrDuplicatePOSIXID, got %v", err)
+	}
+
+	// Verify non-empty OU deletion fails with ErrNotEmpty
+	if err := drv.DeleteOU(ctx, renamedDN); !errors.Is(err, directory.ErrNotEmpty) {
+		t.Fatalf("expected ErrNotEmpty deleting non-empty OU, got %v", err)
+	}
+
+	// 6. UAC flags, Password Reset, Unlock, Group membership, Archive Disable
+	pwNever := true
+	exp := time.Now().UTC().Add(30 * 24 * time.Hour).Truncate(time.Second)
+	if err := drv.SetUserFlags(ctx, created.DN, directory.UACUpdate{
+		PasswordNeverExp: &pwNever,
+		AccountExpires:   &exp,
+	}); err != nil {
+		t.Fatalf("SetUserFlags failed: %v", err)
+	}
+	updated, err := drv.GetUser(ctx, created.DN)
+	if err != nil || !updated.PasswordNeverExp || updated.AccountExpires == nil {
+		t.Fatalf("expected UAC flags persisted, got %+v (err=%v)", updated, err)
+	}
+
+	if err := drv.UnlockUser(ctx, created.DN); err != nil {
+		t.Fatalf("UnlockUser failed: %v", err)
+	}
+
+	// Group CRUD + membership
+	grp, err := drv.CreateGroup(ctx, directory.CreateGroupInput{
+		Name:              "IntTestGroup",
+		Description:       "Temporary group",
+		TargetOU:          "OU=Groups,DC=lab,DC=local",
+		AutoAllocatePOSIX: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateGroup failed: %v", err)
+	}
+	defer func() { _ = drv.DeleteGroup(ctx, grp.DN) }()
+
+	if err := drv.AddGroupMember(ctx, grp.DN, created.DN); err != nil {
+		t.Fatalf("AddGroupMember failed: %v", err)
+	}
+	grpFetched, err := drv.GetGroup(ctx, grp.DN)
+	if err != nil || grpFetched.MemberCount != 1 {
+		t.Fatalf("expected 1 member in group, got %+v (err=%v)", grpFetched, err)
+	}
+	if err := drv.RemoveGroupMember(ctx, grp.DN, created.DN); err != nil {
+		t.Fatalf("RemoveGroupMember failed: %v", err)
+	}
+
+	// Soft-disable + move to Archive OU
+	if err := drv.DisableUser(ctx, created.DN, "OU=Disabled,DC=lab,DC=local"); err != nil {
+		t.Fatalf("DisableUser to Archive OU failed: %v", err)
+	}
+	archivedDN := directory.FirstRDN(created.DN) + ",OU=Disabled,DC=lab,DC=local"
+	archived, err := drv.GetUser(ctx, archivedDN)
+	if err != nil || archived.Enabled {
+		t.Fatalf("expected disabled user in Archive OU, got %+v (err=%v)", archived, err)
+	}
+	created.DN = archivedDN
+
+	// 7. Guardrails: Administrator and Domain Admins cannot be deleted
+	if err := drv.DeleteUser(ctx, "CN=Administrator,CN=Users,DC=lab,DC=local"); !errors.Is(err, directory.ErrProtectedObject) {
+		t.Fatalf("expected ErrProtectedObject deleting Administrator, got %v", err)
+	}
+	if err := drv.DeleteGroup(ctx, "CN=Domain Admins,CN=Users,DC=lab,DC=local"); !errors.Is(err, directory.ErrProtectedObject) {
+		t.Fatalf("expected ErrProtectedObject deleting Domain Admins, got %v", err)
+	}
+
+	// Cleanup user so deferred DeleteOU(renamedDN) succeeds
+	if err := drv.DeleteUser(ctx, created.DN); err != nil {
+		t.Fatalf("DeleteUser cleanup failed: %v", err)
+	}
+}

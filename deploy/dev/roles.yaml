@@ -1,0 +1,74 @@
+roles:
+  - name: admin
+    display_name: "Administrator"
+    description: "Full directory access with OU tree, users, groups, and RBAC YAML builder"
+    match_groups:
+      - "LDAPForge-Admins"
+      - "Domain Admins"
+    ui_mode: tree
+    capabilities:
+      users: [read, create, update, reset_password, unlock, disable, delete, move, manage_groups]
+      groups: [read, create, update, delete, move, manage_members]
+      ous: [read, create, rename, delete]
+      rbac: [read, export]
+    scope:
+      allowed_ous: ["*"]
+      default_user_ou: "OU=Employees,DC=lab,DC=local"
+      default_group_ou: "OU=Groups,DC=lab,DC=local"
+      allowed_groups: ["*"]
+    fields:
+      users:
+        visible: ["*"]
+        editable: ["*"]
+        required: ["username", "displayName"]
+
+  - name: helpdesk
+    display_name: "Helpdesk"
+    description: "Password resets, account unlock/disable, and non-privileged group management"
+    match_groups:
+      - "Helpdesk"
+    ui_mode: tree
+    capabilities:
+      users: [read, update, reset_password, unlock, disable, manage_groups]
+      groups: [read, manage_members]
+      ous: [read]
+      rbac: []
+    scope:
+      allowed_ous: ["*"]
+      default_user_ou: "OU=Employees,DC=lab,DC=local"
+      allowed_groups: ["*"]
+      denied_groups:
+        - "Domain Admins"
+        - "Enterprise Admins"
+        - "Schema Admins"
+        - "LDAPForge-Admins"
+    fields:
+      users:
+        visible: ["*"]
+        editable: ["displayName", "givenName", "sn", "mail", "telephoneNumber", "title", "department", "description"]
+
+  - name: hr-operator
+    display_name: "HR Onboarding Operator"
+    description: "Simplified operator view for creating employees in OU=Employees and assigning standard groups"
+    match_groups:
+      - "HR-Operators"
+    ui_mode: operator
+    capabilities:
+      users: [read, create, update, disable, manage_groups]
+      groups: [read]
+      ous: []
+      rbac: []
+    scope:
+      allowed_ous: ["OU=Employees,DC=lab,DC=local"]
+      default_user_ou: "OU=Employees,DC=lab,DC=local"
+      allowed_groups:
+        - "All-Staff"
+        - "VPN-Users"
+      denied_groups:
+        - "Domain Admins"
+        - "LDAPForge-Admins"
+    fields:
+      users:
+        visible: ["username", "displayName", "givenName", "sn", "mail", "telephoneNumber", "title", "department"]
+        editable: ["displayName", "givenName", "sn", "mail", "telephoneNumber", "title", "department"]
+        required: ["username", "givenName", "sn", "mail"]

@@ -1,0 +1,370 @@
+export interface AuthConfig {
+  ldap_enabled: boolean;
+  oidc_enabled: boolean;
+  oidc_display_name: string;
+  driver: string;
+  version: string;
+}
+
+export interface EffectivePolicy {
+  matched_roles: string[];
+  ui_mode: 'tree' | 'operator';
+  capabilities: {
+    users: string[];
+    groups: string[];
+    ous: string[];
+    rbac: string[];
+  };
+  allowed_ous: string[];
+  default_user_ou: string;
+  default_group_ou: string;
+  allowed_groups: string[];
+  denied_groups: string[];
+  visible_fields: string[];
+  editable_fields: string[];
+  required_fields: string[];
+}
+
+export interface Capabilities {
+  driver_name: string;
+  supports_uac: boolean;
+  supports_lockout: boolean;
+  supports_account_expires: boolean;
+  supports_must_change_password: boolean;
+  supports_posix: boolean;
+  posix_enabled: boolean;
+  posix_auto_allocate: boolean;
+  group_kinds: string[];
+  supports_ou_tree: boolean;
+  supports_archive_ou: boolean;
+}
+
+export interface MeResponse {
+  user: {
+    username: string;
+    display_name: string;
+    email: string;
+    dn: string;
+    auth_method: string;
+    groups: string[];
+  };
+  policy: EffectivePolicy;
+  capabilities: Capabilities;
+  directory: {
+    base_dn: string;
+    user_base_dn: string;
+    group_base_dn: string;
+    archive_ou: string;
+    password_min_length: number;
+    posix: {
+      mode: string;
+      auto_allocate: boolean;
+      uid_min: number;
+      uid_max: number;
+      gid_min: number;
+      gid_max: number;
+      default_shell: string;
+      home_dir_template: string;
+    };
+  };
+}
+
+export interface POSIXUser {
+  uid_number?: number | null;
+  gid_number?: number | null;
+  home_directory?: string;
+  login_shell?: string;
+  gecos?: string;
+}
+
+export interface GroupRef {
+  dn: string;
+  id: string;
+  name: string;
+  kind?: string;
+}
+
+export interface MemberRef {
+  dn: string;
+  id: string;
+  username: string;
+  display_name: string;
+  email?: string;
+}
+
+export interface User {
+  dn: string;
+  id: string;
+  username: string;
+  user_principal_name?: string;
+  cn: string;
+  display_name: string;
+  given_name: string;
+  sn: string;
+  mail: string;
+  telephone_number: string;
+  title: string;
+  department: string;
+  company: string;
+  description: string;
+  ou: string;
+  enabled: boolean;
+  locked: boolean;
+  password_never_expires: boolean;
+  must_change_password: boolean;
+  account_expires?: string | null;
+  object_sid?: string;
+  protected: boolean;
+  groups?: GroupRef[];
+  posix?: POSIXUser | null;
+}
+
+export interface Group {
+  dn: string;
+  id: string;
+  name: string;
+  sam_account_name?: string;
+  kind: string;
+  description: string;
+  ou: string;
+  gid_number?: number | null;
+  object_sid?: string;
+  protected: boolean;
+  member_count: number;
+  members?: MemberRef[];
+  can_manage_members?: boolean;
+}
+
+export interface OUNode {
+  dn: string;
+  id: string;
+  name: string;
+  parent_dn: string;
+  description?: string;
+  is_container: boolean;
+  protected: boolean;
+  children?: OUNode[];
+}
+
+export interface PageResult<T> {
+  items: T[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+}
+
+export interface RoleDefinition {
+  name: string;
+  display_name: string;
+  description?: string;
+  match_groups: string[];
+  ui_mode: 'tree' | 'operator';
+  capabilities: {
+    users: string[];
+    groups: string[];
+    ous: string[];
+    rbac: string[];
+  };
+  scope: {
+    allowed_ous: string[];
+    default_user_ou?: string;
+    default_group_ou?: string;
+    allowed_groups: string[];
+    denied_groups?: string[];
+  };
+  fields: {
+    users: {
+      visible: string[];
+      editable: string[];
+      required?: string[];
+    };
+  };
+}
+
+export class APIError extends Error {
+  status: number;
+  code: string;
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function getCookie(name: string): string {
+  const m = document.cookie.match(new RegExp('(?:^|; )' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '=([^;]*)'));
+  return m ? decodeURIComponent(m[1]) : '';
+}
+
+export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (init.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const method = (init.method ?? 'GET').toUpperCase();
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+    const csrf = getCookie('ldapforge_csrf');
+    if (csrf) {
+      headers.set('X-CSRF-Token', csrf);
+    }
+  }
+
+  const resp = await fetch(path, {
+    ...init,
+    headers,
+    credentials: 'same-origin',
+  });
+
+  const text = await resp.text();
+  let data: unknown = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = text;
+    }
+  }
+
+  if (!resp.ok) {
+    const errObj = (data as { error?: { code?: string; message?: string } })?.error;
+    throw new APIError(
+      resp.status,
+      errObj?.code ?? 'http_error',
+      errObj?.message ?? resp.statusText,
+    );
+  }
+  return data as T;
+}
+
+export const api = {
+  authConfig: () => apiFetch<AuthConfig>('/api/v1/auth/config'),
+  login: (username: string, password: string) =>
+    apiFetch<MeResponse>('/api/v1/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  logout: () => apiFetch<{ status: string }>('/api/v1/auth/logout', { method: 'POST' }),
+  me: () => apiFetch<MeResponse>('/api/v1/me'),
+
+  listUsers: (params: { search?: string; ou?: string; status?: string; page?: number; page_size?: number }) => {
+    const sp = new URLSearchParams();
+    if (params.search) sp.set('search', params.search);
+    if (params.ou) sp.set('ou', params.ou);
+    if (params.status) sp.set('status', params.status);
+    if (params.page) sp.set('page', String(params.page));
+    if (params.page_size) sp.set('page_size', String(params.page_size));
+    return apiFetch<PageResult<User>>(`/api/v1/users?${sp.toString()}`);
+  },
+  getUser: (id: string) => apiFetch<User>(`/api/v1/users/${encodeURIComponent(id)}`),
+  createUser: (payload: Record<string, unknown>) =>
+    apiFetch<User>('/api/v1/users', { method: 'POST', body: JSON.stringify(payload) }),
+  updateUser: (id: string, payload: Record<string, unknown>) =>
+    apiFetch<User>(`/api/v1/users/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  resetPassword: (id: string, password: string, mustChange: boolean) =>
+    apiFetch<{ status: string }>(`/api/v1/users/${encodeURIComponent(id)}/password`, {
+      method: 'POST',
+      body: JSON.stringify({ password, must_change_password: mustChange }),
+    }),
+  updateUAC: (id: string, payload: Record<string, unknown>) =>
+    apiFetch<User>(`/api/v1/users/${encodeURIComponent(id)}/uac`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  unlockUser: (id: string) =>
+    apiFetch<{ status: string }>(`/api/v1/users/${encodeURIComponent(id)}/unlock`, { method: 'POST' }),
+  disableUser: (id: string, moveToArchive: boolean) =>
+    apiFetch<{ status: string }>(`/api/v1/users/${encodeURIComponent(id)}/disable`, {
+      method: 'POST',
+      body: JSON.stringify({ move_to_archive: moveToArchive }),
+    }),
+  moveUser: (id: string, targetOU: string) =>
+    apiFetch<{ dn: string; id: string }>(`/api/v1/users/${encodeURIComponent(id)}/move`, {
+      method: 'POST',
+      body: JSON.stringify({ target_ou: targetOU }),
+    }),
+  deleteUser: (id: string, confirmName: string) =>
+    apiFetch<{ status: string }>(`/api/v1/users/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      body: JSON.stringify({ confirm_name: confirmName }),
+    }),
+  addUserGroup: (userId: string, groupDN: string) =>
+    apiFetch<{ status: string }>(`/api/v1/users/${encodeURIComponent(userId)}/groups`, {
+      method: 'POST',
+      body: JSON.stringify({ group_dn: groupDN }),
+    }),
+  removeUserGroup: (userId: string, groupId: string) =>
+    apiFetch<{ status: string }>(
+      `/api/v1/users/${encodeURIComponent(userId)}/groups/${encodeURIComponent(groupId)}`,
+      { method: 'DELETE' },
+    ),
+
+  listGroups: (params: { search?: string; ou?: string; kind?: string; assignable?: boolean; page?: number; page_size?: number }) => {
+    const sp = new URLSearchParams();
+    if (params.search) sp.set('search', params.search);
+    if (params.ou) sp.set('ou', params.ou);
+    if (params.kind) sp.set('kind', params.kind);
+    if (params.assignable) sp.set('assignable', 'true');
+    if (params.page) sp.set('page', String(params.page));
+    if (params.page_size) sp.set('page_size', String(params.page_size));
+    return apiFetch<PageResult<Group>>(`/api/v1/groups?${sp.toString()}`);
+  },
+  getGroup: (id: string) => apiFetch<Group>(`/api/v1/groups/${encodeURIComponent(id)}`),
+  createGroup: (payload: Record<string, unknown>) =>
+    apiFetch<Group>('/api/v1/groups', { method: 'POST', body: JSON.stringify(payload) }),
+  updateGroup: (id: string, payload: Record<string, unknown>) =>
+    apiFetch<Group>(`/api/v1/groups/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteGroup: (id: string, confirmName: string) =>
+    apiFetch<{ status: string }>(`/api/v1/groups/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      body: JSON.stringify({ confirm_name: confirmName }),
+    }),
+  addGroupMember: (groupId: string, userDN: string) =>
+    apiFetch<{ status: string }>(`/api/v1/groups/${encodeURIComponent(groupId)}/members`, {
+      method: 'POST',
+      body: JSON.stringify({ user_dn: userDN }),
+    }),
+  removeGroupMember: (groupId: string, memberId: string) =>
+    apiFetch<{ status: string }>(
+      `/api/v1/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(memberId)}`,
+      { method: 'DELETE' },
+    ),
+
+  ouTree: () => apiFetch<{ tree: OUNode[] }>('/api/v1/ous/tree'),
+  createOU: (parentDN: string, name: string, description: string) =>
+    apiFetch<OUNode>('/api/v1/ous', {
+      method: 'POST',
+      body: JSON.stringify({ parent_dn: parentDN, name, description }),
+    }),
+  renameOU: (id: string, name: string) =>
+    apiFetch<{ dn: string; id: string }>(`/api/v1/ous/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    }),
+  deleteOU: (id: string) =>
+    apiFetch<{ status: string }>(`/api/v1/ous/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  nextPOSIXID: (type: 'uid' | 'gid') =>
+    apiFetch<{ type: string; id: number }>(`/api/v1/posix/next-id?type=${type}`),
+  checkPOSIXID: (type: 'uid' | 'gid', id: number, excludeId?: string) => {
+    const sp = new URLSearchParams({ type, id: String(id) });
+    if (excludeId) sp.set('exclude_id', excludeId);
+    return apiFetch<{ type: string; id: number; unique: boolean }>(`/api/v1/posix/check-id?${sp.toString()}`);
+  },
+
+  rbacMatrix: () =>
+    apiFetch<{ roles: RoleDefinition[]; yaml: string; configmap_yaml: string }>('/api/v1/rbac/matrix'),
+  rbacValidate: (payload: { yaml?: string; roles?: RoleDefinition[] }) =>
+    apiFetch<{ valid: boolean; error?: string; roles?: RoleDefinition[]; yaml?: string; configmap_yaml?: string }>(
+      '/api/v1/rbac/validate',
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+};
+
+export function hasCap(policy: EffectivePolicy | undefined, res: 'users' | 'groups' | 'ous' | 'rbac', action: string): boolean {
+  if (!policy) return false;
+  return policy.capabilities[res]?.includes(action) ?? false;
+}
+
+export function fieldAllowed(list: string[] | undefined, name: string): boolean {
+  if (!list || list.length === 0) return false;
+  const lower = name.toLowerCase();
+  return list.some((f) => f === '*' || f.toLowerCase() === lower);
+}

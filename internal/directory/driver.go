@@ -1,0 +1,349 @@
+package directory
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+var (
+	ErrNotFound           = errors.New("directory object not found")
+	ErrAlreadyExists      = errors.New("directory object already exists")
+	ErrTLSRequired        = errors.New("TLS (LDAPS or StartTLS) is required for password operations")
+	ErrProtectedObject    = errors.New("operation forbidden on protected system object")
+	ErrDuplicatePOSIXID   = errors.New("POSIX uidNumber/gidNumber is already in use")
+	ErrInvalidCredentials = errors.New("invalid username or password")
+	ErrPasswordPolicy     = errors.New("password rejected by directory policy")
+	ErrUnsupported        = errors.New("operation unsupported by current directory driver")
+	ErrNotEmpty           = errors.New("organizational unit is not empty")
+)
+
+type POSIXIDKind string
+
+const (
+	POSIXIDUID POSIXIDKind = "uid"
+	POSIXIDGID POSIXIDKind = "gid"
+)
+
+// Capabilities communicates backend-specific features to the API and UI.
+type Capabilities struct {
+	DriverName           string   `json:"driver_name"`
+	SupportsUAC          bool     `json:"supports_uac"`
+	SupportsLockout      bool     `json:"supports_lockout"`
+	SupportsAccountExp   bool     `json:"supports_account_expires"`
+	SupportsMustChangePw bool     `json:"supports_must_change_password"`
+	SupportsPOSIX        bool     `json:"supports_posix"`
+	POSIXEnabled         bool     `json:"posix_enabled"`
+	POSIXAutoAllocate    bool     `json:"posix_auto_allocate"`
+	GroupKinds           []string `json:"group_kinds"`
+	SupportsOUTree       bool     `json:"supports_ou_tree"`
+	SupportsArchiveOU    bool     `json:"supports_archive_ou"`
+}
+
+// AuthIdentity represents the identity resolved during direct LDAP login.
+type AuthIdentity struct {
+	DN          string   `json:"dn"`
+	Username    string   `json:"username"`
+	DisplayName string   `json:"display_name"`
+	Email       string   `json:"email"`
+	Groups      []string `json:"groups"`
+}
+
+type GroupRef struct {
+	DN   string `json:"dn"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Kind string `json:"kind,omitempty"`
+}
+
+type MemberRef struct {
+	DN          string `json:"dn"`
+	ID          string `json:"id"`
+	Username    string `json:"username"`
+	DisplayName string `json:"display_name"`
+	Email       string `json:"email,omitempty"`
+}
+
+type POSIXUser struct {
+	UIDNumber     *int64 `json:"uid_number,omitempty"`
+	GIDNumber     *int64 `json:"gid_number,omitempty"`
+	HomeDirectory string `json:"home_directory,omitempty"`
+	LoginShell    string `json:"login_shell,omitempty"`
+	Gecos         string `json:"gecos,omitempty"`
+}
+
+type User struct {
+	DN                 string     `json:"dn"`
+	ID                 string     `json:"id"`
+	Username           string     `json:"username"`
+	UserPrincipalName  string     `json:"user_principal_name,omitempty"`
+	CN                 string     `json:"cn"`
+	DisplayName        string     `json:"display_name"`
+	GivenName          string     `json:"given_name"`
+	Surname            string     `json:"sn"`
+	Email              string     `json:"mail"`
+	TelephoneNumber    string     `json:"telephone_number"`
+	Title              string     `json:"title"`
+	Department         string     `json:"department"`
+	Company            string     `json:"company"`
+	Description        string     `json:"description"`
+	OU                 string     `json:"ou"`
+	Enabled            bool       `json:"enabled"`
+	Locked             bool       `json:"locked"`
+	PasswordNeverExp   bool       `json:"password_never_expires"`
+	MustChangePassword bool       `json:"must_change_password"`
+	AccountExpires     *time.Time `json:"account_expires,omitempty"`
+	ObjectSID          string     `json:"object_sid,omitempty"`
+	Protected          bool       `json:"protected"`
+	Groups             []GroupRef `json:"groups,omitempty"`
+	POSIX              *POSIXUser `json:"posix,omitempty"`
+}
+
+type Group struct {
+	DN             string      `json:"dn"`
+	ID             string      `json:"id"`
+	Name           string      `json:"name"`
+	SAMAccountName string      `json:"sam_account_name,omitempty"`
+	Kind           string      `json:"kind"`
+	Description    string      `json:"description"`
+	OU             string      `json:"ou"`
+	GIDNumber      *int64      `json:"gid_number,omitempty"`
+	ObjectSID      string      `json:"object_sid,omitempty"`
+	Protected      bool        `json:"protected"`
+	MemberCount    int         `json:"member_count"`
+	Members        []MemberRef `json:"members,omitempty"`
+}
+
+type OUNode struct {
+	DN          string   `json:"dn"`
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	ParentDN    string   `json:"parent_dn"`
+	Description string   `json:"description,omitempty"`
+	IsContainer bool     `json:"is_container"`
+	Protected   bool     `json:"protected"`
+	Children    []OUNode `json:"children,omitempty"`
+}
+
+type PageResult[T any] struct {
+	Items      []T `json:"items"`
+	Total      int `json:"total"`
+	Page       int `json:"page"`
+	PageSize   int `json:"page_size"`
+	TotalPages int `json:"total_pages"`
+}
+
+type UserQuery struct {
+	Search   string
+	BaseOU   string
+	Status   string // "", "enabled", "disabled", "locked"
+	Page     int
+	PageSize int
+}
+
+type GroupQuery struct {
+	Search   string
+	BaseOU   string
+	Kind     string // "", "ad_group", "groupOfNames", "posixGroup"
+	Page     int
+	PageSize int
+}
+
+type CreateUserInput struct {
+	Username           string     `json:"username"`
+	CN                 string     `json:"cn,omitempty"`
+	UserPrincipalName  string     `json:"user_principal_name,omitempty"`
+	DisplayName        string     `json:"display_name"`
+	GivenName          string     `json:"given_name"`
+	Surname            string     `json:"sn"`
+	Email              string     `json:"mail"`
+	TelephoneNumber    string     `json:"telephone_number"`
+	Title              string     `json:"title"`
+	Department         string     `json:"department"`
+	Company            string     `json:"company"`
+	Description        string     `json:"description"`
+	TargetOU           string     `json:"target_ou"`
+	Password           string     `json:"password"`
+	Enabled            *bool      `json:"enabled,omitempty"`
+	PasswordNeverExp   bool       `json:"password_never_expires"`
+	MustChangePassword bool       `json:"must_change_password"`
+	AccountExpires     *time.Time `json:"account_expires,omitempty"`
+	Groups             []string   `json:"groups,omitempty"`
+	POSIX              *POSIXUser `json:"posix,omitempty"`
+	AutoAllocatePOSIX  bool       `json:"auto_allocate_posix"`
+}
+
+type UpdateUserInput struct {
+	DisplayName     *string    `json:"display_name,omitempty"`
+	GivenName       *string    `json:"given_name,omitempty"`
+	Surname         *string    `json:"sn,omitempty"`
+	Email           *string    `json:"mail,omitempty"`
+	TelephoneNumber *string    `json:"telephone_number,omitempty"`
+	Title           *string    `json:"title,omitempty"`
+	Department      *string    `json:"department,omitempty"`
+	Company         *string    `json:"company,omitempty"`
+	Description     *string    `json:"description,omitempty"`
+	POSIX           *POSIXUser `json:"posix,omitempty"`
+}
+
+type UACUpdate struct {
+	Enabled             *bool      `json:"enabled,omitempty"`
+	PasswordNeverExp    *bool      `json:"password_never_expires,omitempty"`
+	MustChangePassword  *bool      `json:"must_change_password,omitempty"`
+	AccountExpires      *time.Time `json:"account_expires,omitempty"`
+	ClearAccountExpires bool       `json:"clear_account_expires,omitempty"`
+}
+
+type CreateGroupInput struct {
+	Name              string `json:"name"`
+	Description       string `json:"description"`
+	TargetOU          string `json:"target_ou"`
+	Kind              string `json:"kind,omitempty"` // OpenLDAP: "groupOfNames" | "posixGroup"; AD: "ad_group"
+	GIDNumber         *int64 `json:"gid_number,omitempty"`
+	AutoAllocatePOSIX bool   `json:"auto_allocate_posix"`
+}
+
+type UpdateGroupInput struct {
+	Description *string `json:"description,omitempty"`
+	GIDNumber   *int64  `json:"gid_number,omitempty"`
+}
+
+// DirectoryDriver abstracts Samba AD, OpenLDAP, and future directory backends (LLDAP, FreeIPA).
+type DirectoryDriver interface {
+	Name() string
+	Capabilities() Capabilities
+	Ping(ctx context.Context) error
+	AuthenticateUser(ctx context.Context, username, password string) (*AuthIdentity, error)
+
+	ListUsers(ctx context.Context, q UserQuery) (*PageResult[User], error)
+	GetUser(ctx context.Context, dn string) (*User, error)
+	CreateUser(ctx context.Context, in CreateUserInput) (*User, error)
+	UpdateUser(ctx context.Context, dn string, in UpdateUserInput) (*User, error)
+	SetPassword(ctx context.Context, dn, password string, mustChange bool) error
+	SetUserFlags(ctx context.Context, dn string, flags UACUpdate) error
+	UnlockUser(ctx context.Context, dn string) error
+	DisableUser(ctx context.Context, dn, archiveOU string) error
+	DeleteUser(ctx context.Context, dn string) error
+	MoveObject(ctx context.Context, dn, targetOUDN string) (string, error)
+
+	ListGroups(ctx context.Context, q GroupQuery) (*PageResult[Group], error)
+	GetGroup(ctx context.Context, dn string) (*Group, error)
+	CreateGroup(ctx context.Context, in CreateGroupInput) (*Group, error)
+	UpdateGroup(ctx context.Context, dn string, in UpdateGroupInput) (*Group, error)
+	DeleteGroup(ctx context.Context, dn string) error
+	AddGroupMember(ctx context.Context, groupDN, userDN string) error
+	RemoveGroupMember(ctx context.Context, groupDN, userDN string) error
+
+	ListOUTree(ctx context.Context, baseDN string) ([]OUNode, error)
+	CreateOU(ctx context.Context, parentDN, name, description string) (*OUNode, error)
+	RenameOU(ctx context.Context, dn, newName string) (string, error)
+	DeleteOU(ctx context.Context, dn string) error
+
+	NextFreePOSIXID(ctx context.Context, kind POSIXIDKind) (int64, error)
+	CheckPOSIXIDUnique(ctx context.Context, kind POSIXIDKind, id int64, excludeDN string) (bool, error)
+}
+
+// EncodeDN converts a DN into a URL-safe identifier.
+func EncodeDN(dn string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(dn))
+}
+
+// DecodeDN decodes a URL-safe identifier back to a DN.
+func DecodeDN(id string) (string, error) {
+	b, err := base64.RawURLEncoding.DecodeString(id)
+	if err != nil {
+		return "", fmt.Errorf("invalid object id: %w", err)
+	}
+	dn := strings.TrimSpace(string(b))
+	if dn == "" {
+		return "", errors.New("empty object DN")
+	}
+	return dn, nil
+}
+
+// ParentDN extracts the parent container/OU DN from a full DN.
+func ParentDN(dn string) string {
+	idx := findUnescapedComma(dn)
+	if idx < 0 || idx+1 >= len(dn) {
+		return ""
+	}
+	return strings.TrimSpace(dn[idx+1:])
+}
+
+// FirstRDN returns the first RDN component (e.g. "CN=Alice") of a DN.
+func FirstRDN(dn string) string {
+	idx := findUnescapedComma(dn)
+	if idx < 0 {
+		return strings.TrimSpace(dn)
+	}
+	return strings.TrimSpace(dn[:idx])
+}
+
+// FirstRDNValue extracts the value part of the first RDN (e.g. "Alice" from "CN=Alice,OU=Users,...").
+func FirstRDNValue(dn string) string {
+	rdn := FirstRDN(dn)
+	_, after, ok := strings.Cut(rdn, "=")
+	if !ok {
+		return rdn
+	}
+	return strings.TrimSpace(after)
+}
+
+func findUnescapedComma(s string) int {
+	escaped := false
+	for i := range len(s) {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if s[i] == '\\' {
+			escaped = true
+			continue
+		}
+		if s[i] == ',' {
+			return i
+		}
+	}
+	return -1
+}
+
+// Paginate slices a result slice into a 1-indexed PageResult.
+func Paginate[T any](all []T, page, pageSize int) *PageResult[T] {
+	if page < 1 {
+		page = 1
+	}
+	if pageSize < 1 {
+		pageSize = 25
+	}
+	if pageSize > 200 {
+		pageSize = 200
+	}
+	total := len(all)
+	totalPages := (total + pageSize - 1) / pageSize
+	if totalPages == 0 {
+		totalPages = 1
+	}
+	start := (page - 1) * pageSize
+	if start >= total {
+		return &PageResult[T]{
+			Items:      []T{},
+			Total:      total,
+			Page:       page,
+			PageSize:   pageSize,
+			TotalPages: totalPages,
+		}
+	}
+	end := min(start+pageSize, total)
+	items := make([]T, end-start)
+	copy(items, all[start:end])
+	return &PageResult[T]{
+		Items:      items,
+		Total:      total,
+		Page:       page,
+		PageSize:   pageSize,
+		TotalPages: totalPages,
+	}
+}

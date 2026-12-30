@@ -1,0 +1,169 @@
+when:
+  - event: [push, pull_request]
+    path:
+      exclude:
+        - '*.md'
+        - '**/*.md'
+  - event: [cron, manual]
+  - event: tag
+    ref: refs/tags/v*
+
+variables:
+  - &go_env
+    GOPATH: /woodpecker/go
+    GOMODCACHE: /woodpecker/go/pkg/mod
+    GOCACHE: /woodpecker/go/.cache
+  - &docker_step
+    image: woodpeckerci/plugin-docker-buildx:6.1.2
+    privileged: true
+  - &docker_settings
+    repo: docker.io/timophey73/ldapforge
+    auto_tag: true
+    platforms:
+      - linux/amd64
+      - linux/arm64
+    build_args:
+      - CI_COMMIT_TAG=${CI_COMMIT_TAG}
+      - PRG_VERSION=0.1.0
+      - CI_PIPELINE_NUMBER=${CI_PIPELINE_NUMBER}
+
+services:
+  - name: openldap
+    image: debian:bookworm-slim
+    environment:
+      DEBIAN_FRONTEND: noninteractive
+    commands:
+      - |
+        set -eu
+        apt-get update -qq
+        apt-get install -y -qq --no-install-recommends slapd ldap-utils openssl ca-certificates >/dev/null
+        rm -rf /etc/ldap/slapd.d/* /var/lib/ldap/*
+        export CERTS_DIR="$$CI_WORKSPACE/.ci-certs/openldap"
+        sh "$$CI_WORKSPACE/deploy/dev/certs/generate-ca.sh" "$$CERTS_DIR"
+        exec bash "$$CI_WORKSPACE/deploy/dev/openldap/entrypoint.sh"
+
+  - name: samba-ad
+    image: debian:bookworm-slim
+    environment:
+      DEBIAN_FRONTEND: noninteractive
+    commands:
+      - |
+        set -eu
+        apt-get update -qq
+        apt-get install -y -qq --no-install-recommends \
+          samba samba-ad-dc samba-ad-provision samba-dsdb-modules samba-vfs-modules \
+          winbind krb5-user ldap-utils openssl ca-certificates >/dev/null
+        rm -f /etc/samba/smb.conf
+        export CERTS_DIR="$$CI_WORKSPACE/.ci-certs/samba-ad"
+        sh "$$CI_WORKSPACE/deploy/dev/certs/generate-ca.sh" "$$CERTS_DIR"
+        exec bash "$$CI_WORKSPACE/deploy/dev/samba-ad/entrypoint.sh"
+
+steps:
+  - name: web check & build
+    image: node:22-alpine
+    commands:
+      - cd web
+      - npm ci
+      - npm run lint
+      - npm run typecheck
+      - npm run build
+      - npm audit --omit=dev --audit-level=high
+      - rm -rf node_modules
+
+  - name: golang lint
+    image: golangci/golangci-lint:v2.15.0
+    environment:
+      <<: *go_env
+    commands:
+      - go mod download
+      - golangci-lint run -v
+
+  - name: vulncheck
+    image: golang:1.27.5
+    environment:
+      <<: *go_env
+    commands:
+      - go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
+  - name: helm lint
+    image: alpine/helm:3.17.2
+    commands:
+      - helm lint deploy/helm/ldapforge
+      - helm template ldapforge deploy/helm/ldapforge >/dev/null
+      - helm template ldapforge deploy/helm/ldapforge --set metrics.enabled=true --set metrics.serviceMonitor.enabled=true --set ingress.enabled=true >/dev/null
+
+  - name: trivy scan
+    image: aquasec/trivy:0.60.0
+    commands:
+      - trivy fs --scanners vuln,misconfig,secret --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --skip-dirs web/node_modules,.ci-certs,deploy/dev .
+
+  - name: unit test
+    image: golang:1.27.5
+    environment:
+      <<: *go_env
+    commands:
+      - go test -v -race -coverprofile=coverage.out ./...
+
+  - name: wait directories online
+    image: debian:bookworm-slim
+    environment:
+      DEBIAN_FRONTEND: noninteractive
+    commands:
+      - |
+        set -eu
+        apt-get update -qq && apt-get install -y -qq --no-install-recommends ldap-utils >/dev/null
+        echo "Waiting for OpenLDAP (LDAPS + StartTLS)..."
+        i=0
+        until [ -f "$$CI_WORKSPACE/.ci-certs/openldap/ca.crt" ] && \
+              LDAPTLS_CACERT="$$CI_WORKSPACE/.ci-certs/openldap/ca.crt" \
+              ldapsearch -LLL -x -H ldaps://openldap:636 -D "cn=admin,dc=lab,dc=local" -w "AdminPass123!" -b "dc=lab,dc=local" -s base "(objectClass=*)" dn >/dev/null 2>&1; do
+          sleep 3
+          i=$$((i+1))
+          test $$i -gt 40 && exit 1
+        done
+        echo "OpenLDAP is online."
+
+        echo "Waiting for Samba AD DC (LDAPS)..."
+        i=0
+        until [ -f "$$CI_WORKSPACE/.ci-certs/samba-ad/ca.crt" ] && \
+              LDAPTLS_CACERT="$$CI_WORKSPACE/.ci-certs/samba-ad/ca.crt" \
+              ldapsearch -LLL -x -H ldaps://samba-ad:636 -D "CN=Administrator,CN=Users,DC=lab,DC=local" -w "AdminPass123!" -b "DC=lab,DC=local" -s base "(objectClass=*)" dn >/dev/null 2>&1; do
+          sleep 3
+          i=$$((i+1))
+          test $$i -gt 60 && exit 1
+        done
+        echo "Samba AD DC is online."
+
+  - name: integration test
+    image: golang:1.27.5
+    environment:
+      <<: *go_env
+      SAMBA_AD_LDAPS_URL: "ldaps://samba-ad:636"
+      SAMBA_AD_PLAIN_URL: "ldap://samba-ad:389"
+      OPENLDAP_LDAPS_URL: "ldaps://openldap:636"
+      OPENLDAP_STARTTLS_URL: "ldap://openldap:389"
+    commands:
+      - export SAMBA_AD_CA_CERT="$$CI_WORKSPACE/.ci-certs/samba-ad/ca.crt"
+      - export OPENLDAP_CA_CERT="$$CI_WORKSPACE/.ci-certs/openldap/ca.crt"
+      - go test -tags=integration -v -count=1 ./internal/directory/sambaad/... ./internal/directory/openldap/...
+      - rm -rf "$$CI_WORKSPACE/.ci-certs" coverage.out
+
+  - name: build image
+    <<: *docker_step
+    when:
+      - event: [push, pull_request, cron, manual]
+    settings:
+      <<: *docker_settings
+      dry_run: true
+
+  - name: publish
+    <<: *docker_step
+    when:
+      - event: tag
+        ref: refs/tags/v*
+    settings:
+      <<: *docker_settings
+      username: timophey73
+      password:
+        from_secret: docker_password
+      dry_run: false

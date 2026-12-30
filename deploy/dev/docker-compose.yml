@@ -1,0 +1,109 @@
+services:
+  cert-gen:
+    image: alpine:3.21
+    command: ["/bin/sh", "-c", "if [ ! -f /certs/ca.crt ] || [ ! -f /certs/samba-ad.crt ] || [ ! -f /certs/openldap.crt ]; then apk add --no-cache openssl >/dev/null; fi && /bin/sh /scripts/generate-ca.sh /certs"]
+    volumes:
+      - ./certs/generate-ca.sh:/scripts/generate-ca.sh:ro
+      - ./certs/generated:/certs
+
+  samba-ad:
+    build:
+      context: ./samba-ad
+    hostname: dc1
+    domainname: lab.local
+    depends_on:
+      cert-gen:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:1636:636"
+      - "127.0.0.1:1389:389"
+    volumes:
+      - ./certs/generated:/certs:ro
+    healthcheck:
+      test: ["CMD-SHELL", "LDAPTLS_CACERT=/certs/ca.crt ldapsearch -H ldaps://localhost:636 -D 'CN=Administrator,CN=Users,DC=lab,DC=local' -w 'AdminPass123!' -b 'DC=lab,DC=local' -s base '(objectClass=*)' dn >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 25
+
+  openldap:
+    build:
+      context: ./openldap
+    hostname: openldap
+    depends_on:
+      cert-gen:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:2636:636"
+      - "127.0.0.1:2389:389"
+    volumes:
+      - ./certs/generated:/certs:ro
+    healthcheck:
+      test: ["CMD-SHELL", "LDAPTLS_CACERT=/certs/ca.crt ldapsearch -H ldaps://localhost:636 -D 'cn=admin,dc=lab,dc=local' -w 'AdminPass123!' -b 'dc=lab,dc=local' -s base '(objectClass=*)' dn >/dev/null"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  ldapforge-ad:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    depends_on:
+      samba-ad:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${LDAPFORGE_AD_PORT:-18080}:8080"
+      - "127.0.0.1:${LDAPFORGE_METRICS_PORT:-19090}:9090"
+    environment:
+      LDAP_DRIVER: "samba-ad"
+      LDAP_URLS: "ldaps://samba-ad:636"
+      LDAP_CA_CERT_FILE: "/certs/ca.crt"
+      LDAP_BASE_DN: "DC=lab,DC=local"
+      LDAP_BIND_DN: "CN=svc-ldapforge,CN=Users,DC=lab,DC=local"
+      LDAP_BIND_PASSWORD: "SvcPass123!"
+      LDAP_USER_BASE_DN: "OU=Employees,DC=lab,DC=local"
+      LDAP_GROUP_BASE_DN: "OU=Groups,DC=lab,DC=local"
+      POSIX_MODE: "rfc2307"
+      POSIX_AUTO_ALLOCATE: "true"
+      POSIX_UID_MIN: "10000"
+      POSIX_UID_MAX: "60000"
+      POSIX_GID_MIN: "10000"
+      POSIX_GID_MAX: "60000"
+      POSIX_DEFAULT_GID: "10000"
+      ARCHIVE_OU: "OU=Disabled,DC=lab,DC=local"
+      SESSION_SECRET: "dev-only-session-secret-at-least-32-chars!"
+      COOKIE_SECURE: "false"
+      ROLES_FILE: "/etc/ldapforge/roles.yaml"
+      METRICS_ENABLED: "true"
+      METRICS_ADDR: ":9090"
+    volumes:
+      - ./certs/generated/ca.crt:/certs/ca.crt:ro
+      - ./roles.yaml:/etc/ldapforge/roles.yaml:ro
+
+  ldapforge-openldap:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    depends_on:
+      openldap:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${LDAPFORGE_OPENLDAP_PORT:-18081}:8080"
+    environment:
+      LDAP_DRIVER: "openldap"
+      LDAP_URLS: "ldap://openldap:389"
+      LDAP_STARTTLS: "true"
+      LDAP_CA_CERT_FILE: "/certs/ca.crt"
+      LDAP_BASE_DN: "dc=lab,dc=local"
+      LDAP_BIND_DN: "cn=admin,dc=lab,dc=local"
+      LDAP_BIND_PASSWORD: "AdminPass123!"
+      LDAP_USER_BASE_DN: "ou=employees,dc=lab,dc=local"
+      LDAP_GROUP_BASE_DN: "ou=groups,dc=lab,dc=local"
+      POSIX_MODE: "rfc2307"
+      POSIX_AUTO_ALLOCATE: "true"
+      POSIX_DEFAULT_GID: "10000"
+      ARCHIVE_OU: "ou=disabled,dc=lab,dc=local"
+      SESSION_SECRET: "dev-only-session-secret-at-least-32-chars!"
+      COOKIE_SECURE: "false"
+      ROLE_ADMIN_GROUPS: "LDAPForge-Admins"
+    volumes:
+      - ./certs/generated/ca.crt:/certs/ca.crt:ro

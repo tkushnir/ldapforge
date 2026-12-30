@@ -1,0 +1,13 @@
+.git
+.woodpecker/
+.ci-certs/
+bin/
+dist/
+web/node_modules/
+web/dist/
+deploy/dev/
+deploy/helm/
+docs/
+*.md
+*.test
+*.out

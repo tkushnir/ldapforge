@@ -1,0 +1,509 @@
+package api
+
+import (
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/tkushnir/ldapforge/internal/config"
+	"github.com/tkushnir/ldapforge/internal/directory"
+	"github.com/tkushnir/ldapforge/internal/rbac"
+)
+
+func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
+	actor := getActor(r)
+	if !actor.Policy.CanUser(config.ActionRead, "") {
+		writeError(w, http.StatusForbidden, "forbidden", "Insufficient permissions to list users")
+		return
+	}
+
+	q := r.URL.Query()
+	baseOU := strings.TrimSpace(q.Get("ou"))
+	if baseOU != "" && !actor.Policy.CanUser(config.ActionRead, baseOU) {
+		writeError(w, http.StatusForbidden, "forbidden", "OU outside your allowed role scope")
+		return
+	}
+	page, _ := strconv.Atoi(q.Get("page"))
+	pageSize, _ := strconv.Atoi(q.Get("page_size"))
+
+	// Fetch across baseOU (or BaseDN) and filter by RBAC OU scope before final pagination.
+	start := time.Now()
+	allRes, err := s.driver.ListUsers(r.Context(), directory.UserQuery{
+		Search:   q.Get("search"),
+		BaseOU:   baseOU,
+		Status:   q.Get("status"),
+		Page:     1,
+		PageSize: 200,
+	})
+	s.metrics.ObserveLDAP(s.driver.Name(), "list_users", err, time.Since(start))
+	if err != nil {
+		writeDirError(w, err)
+		return
+	}
+
+	visible := make([]directory.User, 0, len(allRes.Items))
+	for _, u := range allRes.Items {
+		if !actor.Policy.CanUser(config.ActionRead, u.DN) {
+			continue
+		}
+		visible = append(visible, maskUserFields(u, actor.Policy))
+	}
+
+	writeJSON(w, http.StatusOK, directory.Paginate(visible, page, pageSize))
+}
+
+func (s *Server) handleGetUser(w http.ResponseWriter, r *http.Request) {
+	actor := getActor(r)
+	dn, err := directory.DecodeDN(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", err.Error())
+		return
+	}
+	if !actor.Policy.CanUser(config.ActionRead, dn) {
+		writeError(w, http.StatusForbidden, "forbidden", "User is outside your role scope")
+		return
+	}
+
+	start := time.Now()
+	u, err := s.driver.GetUser(r.Context(), dn)
+	s.metrics.ObserveLDAP(s.driver.Name(), "get_user", err, time.Since(start))
+	if err != nil {
+		writeDirError(w, err)
+		return
+	}
+	masked := maskUserFields(*u, actor.Policy)
+	writeJSON(w, http.StatusOK, masked)
+}
+
+func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
+	actor := getActor(r)
+	var in directory.CreateUserInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "Invalid user payload: "+err.Error())
+		return
+	}
+
+	if strings.TrimSpace(in.TargetOU) == "" {
+		if actor.Policy.DefaultUserOU != "" {
+			in.TargetOU = actor.Policy.DefaultUserOU
+		} else {
+			in.TargetOU = s.cfg.LDAP.UserBaseDN
+		}
+	}
+
+	if !actor.Policy.CanUser(config.ActionCreate, in.TargetOU) {
+		s.auditEvent(actor, "user.create", in.TargetOU, map[string]any{"username": in.Username}, errDenied)
+		writeError(w, http.StatusForbidden, "forbidden", "You do not have permission to create users in this OU")
+		return
+	}
+
+	// Verify requested initial groups against RBAC allowed/denied group rules.
+	for _, gdn := range in.Groups {
+		if !actor.Policy.CanManageGroupMembership(in.TargetOU, gdn, directory.FirstRDNValue(gdn)) {
+			s.auditEvent(actor, "user.create", in.TargetOU, map[string]any{"username": in.Username, "group": gdn}, errDenied)
+			writeError(w, http.StatusForbidden, "forbidden", fmt.Sprintf("You cannot assign group %q", directory.FirstRDNValue(gdn)))
+			return
+		}
+	}
+
+	start := time.Now()
+	u, err := s.driver.CreateUser(r.Context(), in)
+	s.metrics.ObserveLDAP(s.driver.Name(), "create_user", err, time.Since(start))
+	auditAttrs := map[string]any{
+		"username":  in.Username,
+		"target_ou": in.TargetOU,
+		"groups":    in.Groups,
+		"password":  in.Password, // redacted automatically by audit logger
+	}
+	if err != nil {
+		s.auditEvent(actor, "user.create", in.TargetOU, auditAttrs, err)
+		writeDirError(w, err)
+		return
+	}
+	s.auditEvent(actor, "user.create", u.DN, auditAttrs, nil)
+	writeJSON(w, http.StatusCreated, maskUserFields(*u, actor.Policy))
+}
+
+func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
+	actor := getActor(r)
+	dn, err := directory.DecodeDN(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", err.Error())
+		return
+	}
+	if !actor.Policy.CanUser(config.ActionUpdate, dn) {
+		s.auditEvent(actor, "user.update", dn, nil, errDenied)
+		writeError(w, http.StatusForbidden, "forbidden", "Insufficient permissions to update this user")
+		return
+	}
+
+	var in directory.UpdateUserInput
+	if err := decodeJSON(r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "Invalid update payload: "+err.Error())
+		return
+	}
+
+	// Enforce per-field RBAC editing restrictions.
+	changed := map[string]any{}
+	checkField := func(name string, ptr *string) bool {
+		if ptr == nil {
+			return true
+		}
+		if !actor.Policy.CanEditUserField(dn, name) {
+			s.auditEvent(actor, "user.update", dn, map[string]any{"blocked_field": name}, errDenied)
+			writeError(w, http.StatusForbidden, "field_forbidden", fmt.Sprintf("Your role cannot edit attribute %q", name))
+			return false
+		}
+		changed[name] = *ptr
+		return true
+	}
+
+	if !checkField("displayName", in.DisplayName) ||
+		!checkField("givenName", in.GivenName) ||
+		!checkField("sn", in.Surname) ||
+		!checkField("mail", in.Email) ||
+		!checkField("telephoneNumber", in.TelephoneNumber) ||
+		!checkField("title", in.Title) ||
+		!checkField("department", in.Department) ||
+		!checkField("company", in.Company) ||
+		!checkField("description", in.Description) {
+		return
+	}
+	if in.POSIX != nil {
+		if !actor.Policy.CanEditUserField(dn, "posix") && !actor.Policy.CanEditUserField(dn, "uidNumber") {
+			s.auditEvent(actor, "user.update", dn, map[string]any{"blocked_field": "posix"}, errDenied)
+			writeError(w, http.StatusForbidden, "field_forbidden", "Your role cannot edit POSIX attributes")
+			return
+		}
+		changed["posix"] = in.POSIX
+	}
+
+	start := time.Now()
+	u, err := s.driver.UpdateUser(r.Context(), dn, in)
+	s.metrics.ObserveLDAP(s.driver.Name(), "update_user", err, time.Since(start))
+	s.auditEvent(actor, "user.update", dn, changed, err)
+	if err != nil {
+		writeDirError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, maskUserFields(*u, actor.Policy))
+}
+
+func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
+	actor := getActor(r)
+	dn, err := directory.DecodeDN(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", err.Error())
+		return
+	}
+	if !actor.Policy.CanUser(config.ActionResetPassword, dn) {
+		s.auditEvent(actor, "user.reset_password", dn, nil, errDenied)
+		writeError(w, http.StatusForbidden, "forbidden", "Insufficient permissions to reset password")
+		return
+	}
+
+	var req struct {
+		Password           string `json:"password"`
+		MustChangePassword bool   `json:"must_change_password"`
+	}
+	if err := decodeJSON(r, &req); err != nil || strings.TrimSpace(req.Password) == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "New password is required")
+		return
+	}
+
+	start := time.Now()
+	err = s.driver.SetPassword(r.Context(), dn, req.Password, req.MustChangePassword)
+	s.metrics.ObserveLDAP(s.driver.Name(), "set_password", err, time.Since(start))
+	s.auditEvent(actor, "user.reset_password", dn, map[string]any{
+		"password":             req.Password,
+		"must_change_password": req.MustChangePassword,
+	}, err)
+	if err != nil {
+		writeDirError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "password_updated"})
+}
+
+func (s *Server) handleUpdateUAC(w http.ResponseWriter, r *http.Request) {
+	actor := getActor(r)
+	dn, err := directory.DecodeDN(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", err.Error())
+		return
+	}
+
+	var flags directory.UACUpdate
+	if err := decodeJSON(r, &flags); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "Invalid UAC flags payload")
+		return
+	}
+
+	allowed := actor.Policy.CanUser(config.ActionUpdate, dn) ||
+		(flags.Enabled != nil && actor.Policy.CanUser(config.ActionDisable, dn))
+	if !allowed {
+		s.auditEvent(actor, "user.uac_update", dn, nil, errDenied)
+		writeError(w, http.StatusForbidden, "forbidden", "Insufficient permissions to update account flags")
+		return
+	}
+
+	start := time.Now()
+	err = s.driver.SetUserFlags(r.Context(), dn, flags)
+	s.metrics.ObserveLDAP(s.driver.Name(), "set_uac", err, time.Since(start))
+	s.auditEvent(actor, "user.uac_update", dn, map[string]any{"flags": flags}, err)
+	if err != nil {
+		writeDirError(w, err)
+		return
+	}
+	u, err := s.driver.GetUser(r.Context(), dn)
+	if err != nil {
+		writeDirError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, maskUserFields(*u, actor.Policy))
+}
+
+func (s *Server) handleUnlockUser(w http.ResponseWriter, r *http.Request) {
+	actor := getActor(r)
+	dn, err := directory.DecodeDN(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", err.Error())
+		return
+	}
+	if !actor.Policy.CanUser(config.ActionUnlock, dn) {
+		s.auditEvent(actor, "user.unlock", dn, nil, errDenied)
+		writeError(w, http.StatusForbidden, "forbidden", "Insufficient permissions to unlock accounts")
+		return
+	}
+
+	start := time.Now()
+	err = s.driver.UnlockUser(r.Context(), dn)
+	s.metrics.ObserveLDAP(s.driver.Name(), "unlock_user", err, time.Since(start))
+	s.auditEvent(actor, "user.unlock", dn, nil, err)
+	if err != nil {
+		writeDirError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "unlocked"})
+}
+
+func (s *Server) handleDisableUser(w http.ResponseWriter, r *http.Request) {
+	actor := getActor(r)
+	dn, err := directory.DecodeDN(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", err.Error())
+		return
+	}
+	if !actor.Policy.CanUser(config.ActionDisable, dn) {
+		s.auditEvent(actor, "user.disable", dn, nil, errDenied)
+		writeError(w, http.StatusForbidden, "forbidden", "Insufficient permissions to disable this account")
+		return
+	}
+
+	var req struct {
+		MoveToArchive bool `json:"move_to_archive"`
+	}
+	_ = decodeJSON(r, &req)
+	archiveOU := ""
+	if req.MoveToArchive {
+		archiveOU = s.cfg.Guardrails.ArchiveOU
+	}
+
+	start := time.Now()
+	err = s.driver.DisableUser(r.Context(), dn, archiveOU)
+	s.metrics.ObserveLDAP(s.driver.Name(), "disable_user", err, time.Since(start))
+	s.auditEvent(actor, "user.disable", dn, map[string]any{"archive_ou": archiveOU}, err)
+	if err != nil {
+		writeDirError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "disabled"})
+}
+
+func (s *Server) handleMoveUser(w http.ResponseWriter, r *http.Request) {
+	actor := getActor(r)
+	dn, err := directory.DecodeDN(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", err.Error())
+		return
+	}
+	var req struct {
+		TargetOU string `json:"target_ou"`
+	}
+	if err := decodeJSON(r, &req); err != nil || strings.TrimSpace(req.TargetOU) == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "target_ou is required")
+		return
+	}
+	if !actor.Policy.CanUser(config.ActionMove, dn) || !actor.Policy.CanUser(config.ActionMove, req.TargetOU) {
+		s.auditEvent(actor, "user.move", dn, map[string]any{"target_ou": req.TargetOU}, errDenied)
+		writeError(w, http.StatusForbidden, "forbidden", "Insufficient permissions to move user to target OU")
+		return
+	}
+
+	start := time.Now()
+	newDN, err := s.driver.MoveObject(r.Context(), dn, req.TargetOU)
+	s.metrics.ObserveLDAP(s.driver.Name(), "move_user", err, time.Since(start))
+	s.auditEvent(actor, "user.move", dn, map[string]any{"target_ou": req.TargetOU, "new_dn": newDN}, err)
+	if err != nil {
+		writeDirError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"dn": newDN, "id": directory.EncodeDN(newDN)})
+}
+
+func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
+	actor := getActor(r)
+	dn, err := directory.DecodeDN(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", err.Error())
+		return
+	}
+	if !actor.Policy.CanUser(config.ActionDelete, dn) {
+		s.auditEvent(actor, "user.delete", dn, nil, errDenied)
+		writeError(w, http.StatusForbidden, "forbidden", "Hard delete is restricted to authorized administrators")
+		return
+	}
+
+	var req struct {
+		ConfirmName string `json:"confirm_name"`
+	}
+	if err := decodeJSON(r, &req); err != nil || strings.TrimSpace(req.ConfirmName) == "" {
+		writeError(w, http.StatusBadRequest, "confirmation_required", "confirm_name matching the username is required for hard delete")
+		return
+	}
+
+	u, err := s.driver.GetUser(r.Context(), dn)
+	if err != nil {
+		writeDirError(w, err)
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(req.ConfirmName), u.Username) {
+		writeError(w, http.StatusBadRequest, "confirmation_mismatch", "Confirmation name does not match target username")
+		return
+	}
+
+	start := time.Now()
+	err = s.driver.DeleteUser(r.Context(), dn)
+	s.metrics.ObserveLDAP(s.driver.Name(), "delete_user", err, time.Since(start))
+	s.auditEvent(actor, "user.delete", dn, map[string]any{"username": u.Username}, err)
+	if err != nil {
+		writeDirError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (s *Server) handleAddUserGroup(w http.ResponseWriter, r *http.Request) {
+	actor := getActor(r)
+	userDN, err := directory.DecodeDN(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", err.Error())
+		return
+	}
+	var req struct {
+		GroupDN string `json:"group_dn"`
+		GroupID string `json:"group_id"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
+		return
+	}
+	groupDN := strings.TrimSpace(req.GroupDN)
+	if groupDN == "" && req.GroupID != "" {
+		groupDN, err = directory.DecodeDN(req.GroupID)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_group_id", err.Error())
+			return
+		}
+	}
+	if groupDN == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "group_dn or group_id is required")
+		return
+	}
+
+	if !actor.Policy.CanManageGroupMembership(userDN, groupDN, directory.FirstRDNValue(groupDN)) {
+		s.auditEvent(actor, "user.add_group", userDN, map[string]any{"group_dn": groupDN}, errDenied)
+		writeError(w, http.StatusForbidden, "forbidden", "Your role cannot assign this group")
+		return
+	}
+
+	start := time.Now()
+	err = s.driver.AddGroupMember(r.Context(), groupDN, userDN)
+	s.metrics.ObserveLDAP(s.driver.Name(), "add_group_member", err, time.Since(start))
+	s.auditEvent(actor, "user.add_group", userDN, map[string]any{"group_dn": groupDN}, err)
+	if err != nil {
+		writeDirError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "added"})
+}
+
+func (s *Server) handleRemoveUserGroup(w http.ResponseWriter, r *http.Request) {
+	actor := getActor(r)
+	userDN, err := directory.DecodeDN(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", err.Error())
+		return
+	}
+	groupDN, err := directory.DecodeDN(chi.URLParam(r, "groupId"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_group_id", err.Error())
+		return
+	}
+	if !actor.Policy.CanManageGroupMembership(userDN, groupDN, directory.FirstRDNValue(groupDN)) {
+		s.auditEvent(actor, "user.remove_group", userDN, map[string]any{"group_dn": groupDN}, errDenied)
+		writeError(w, http.StatusForbidden, "forbidden", "Your role cannot remove membership from this group")
+		return
+	}
+
+	start := time.Now()
+	err = s.driver.RemoveGroupMember(r.Context(), groupDN, userDN)
+	s.metrics.ObserveLDAP(s.driver.Name(), "remove_group_member", err, time.Since(start))
+	s.auditEvent(actor, "user.remove_group", userDN, map[string]any{"group_dn": groupDN}, err)
+	if err != nil {
+		writeDirError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "removed"})
+}
+
+func maskUserFields(u directory.User, p *rbac.EffectivePolicy) directory.User {
+	if p == nil {
+		return u
+	}
+	if !p.IsFieldVisible("displayName") {
+		u.DisplayName = ""
+	}
+	if !p.IsFieldVisible("givenName") {
+		u.GivenName = ""
+	}
+	if !p.IsFieldVisible("sn") {
+		u.Surname = ""
+	}
+	if !p.IsFieldVisible("mail") {
+		u.Email = ""
+	}
+	if !p.IsFieldVisible("telephoneNumber") {
+		u.TelephoneNumber = ""
+	}
+	if !p.IsFieldVisible("title") {
+		u.Title = ""
+	}
+	if !p.IsFieldVisible("department") {
+		u.Department = ""
+	}
+	if !p.IsFieldVisible("company") {
+		u.Company = ""
+	}
+	if !p.IsFieldVisible("description") {
+		u.Description = ""
+	}
+	if !p.IsFieldVisible("posix") && !p.IsFieldVisible("uidNumber") {
+		u.POSIX = nil
+	}
+	return u
+}

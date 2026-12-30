@@ -1,0 +1,1269 @@
+package sambaad
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/go-ldap/ldap/v3"
+
+	"github.com/tkushnir/ldapforge/internal/config"
+	"github.com/tkushnir/ldapforge/internal/directory"
+)
+
+func init() {
+	directory.Register(config.DriverSambaAD, New)
+}
+
+type Driver struct {
+	cfg   *config.Config
+	cm    *directory.ConnManager
+	guard *directory.Guardrails
+}
+
+func New(cfg *config.Config, cm *directory.ConnManager, guard *directory.Guardrails) (directory.DirectoryDriver, error) {
+	return &Driver{cfg: cfg, cm: cm, guard: guard}, nil
+}
+
+func (d *Driver) Name() string { return config.DriverSambaAD }
+
+func (d *Driver) Capabilities() directory.Capabilities {
+	return directory.Capabilities{
+		DriverName:           config.DriverSambaAD,
+		SupportsUAC:          true,
+		SupportsLockout:      true,
+		SupportsAccountExp:   true,
+		SupportsMustChangePw: true,
+		SupportsPOSIX:        true,
+		POSIXEnabled:         d.cfg.POSIX.Mode == config.POSIXModeRFC2307,
+		POSIXAutoAllocate:    d.cfg.POSIX.Mode == config.POSIXModeRFC2307 && d.cfg.POSIX.AutoAllocate,
+		GroupKinds:           []string{"ad_group"},
+		SupportsOUTree:       true,
+		SupportsArchiveOU:    d.cfg.Guardrails.ArchiveOU != "",
+	}
+}
+
+func (d *Driver) Ping(ctx context.Context) error {
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+
+	req := ldap.NewSearchRequest(
+		"",
+		ldap.ScopeBaseObject,
+		ldap.NeverDerefAliases,
+		1, 5, false,
+		"(objectClass=*)",
+		[]string{"defaultNamingContext", "dnsHostName"},
+		nil,
+	)
+	_, err = c.Search(req)
+	return err
+}
+
+func (d *Driver) AuthenticateUser(ctx context.Context, username, password string) (*directory.AuthIdentity, error) {
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+
+	esc := ldap.EscapeFilter(strings.TrimSpace(username))
+	filter := d.cfg.LDAP.UserSearchFilter
+	if filter == "" {
+		filter = fmt.Sprintf("(&(objectClass=user)(objectCategory=person)(!(objectClass=computer))(|(sAMAccountName=%s)(userPrincipalName=%s)))", esc, esc)
+	} else {
+		filter = fmt.Sprintf(filter, esc)
+	}
+
+	req := ldap.NewSearchRequest(
+		d.cfg.LDAP.BaseDN,
+		ldap.ScopeWholeSubtree,
+		ldap.NeverDerefAliases,
+		2, 10, false,
+		filter,
+		[]string{"dn", "sAMAccountName", "displayName", "cn", "mail", "memberOf", "userAccountControl"},
+		nil,
+	)
+	res, err := c.Search(req)
+	if err != nil {
+		return nil, fmt.Errorf("lookup user %q: %w", username, err)
+	}
+	if len(res.Entries) != 1 {
+		return nil, directory.ErrInvalidCredentials
+	}
+	entry := res.Entries[0]
+
+	if err := d.cm.VerifyUserBind(ctx, entry.DN, password); err != nil {
+		return nil, err
+	}
+
+	groups := d.resolveUserGroups(c, entry.DN, entry.GetAttributeValues("memberOf"))
+	displayName := entry.GetAttributeValue("displayName")
+	if displayName == "" {
+		displayName = entry.GetAttributeValue("cn")
+	}
+
+	return &directory.AuthIdentity{
+		DN:          entry.DN,
+		Username:    entry.GetAttributeValue("sAMAccountName"),
+		DisplayName: displayName,
+		Email:       entry.GetAttributeValue("mail"),
+		Groups:      groups,
+	}, nil
+}
+
+func (d *Driver) resolveUserGroups(c *directory.Conn, userDN string, directMemberOf []string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(dn string) {
+		if dn == "" {
+			return
+		}
+		key := strings.ToLower(dn)
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, dn)
+		}
+	}
+	for _, g := range directMemberOf {
+		add(g)
+	}
+
+	// Use AD LDAP_MATCHING_RULE_IN_CHAIN to resolve nested admin/role groups cleanly.
+	req := ldap.NewSearchRequest(
+		d.cfg.LDAP.BaseDN,
+		ldap.ScopeWholeSubtree,
+		ldap.NeverDerefAliases,
+		0, 10, false,
+		fmt.Sprintf("(&(objectClass=group)(member:1.2.840.113556.1.4.1941:=%s))", ldap.EscapeFilter(userDN)),
+		[]string{"dn"},
+		nil,
+	)
+	if entries, err := d.cm.SearchPaged(c, req); err == nil {
+		for _, e := range entries {
+			add(e.DN)
+		}
+	}
+	return out
+}
+
+func (d *Driver) userAttrs() []string {
+	attrs := []string{
+		"dn", "cn", "sAMAccountName", "userPrincipalName", "displayName",
+		"givenName", "sn", "mail", "telephoneNumber", "title", "department",
+		"company", "description", "userAccountControl", "msDS-User-Account-Control-Computed",
+		"lockoutTime", "pwdLastSet", "accountExpires", "objectSid", "memberOf",
+	}
+	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 {
+		attrs = append(attrs, "uidNumber", "gidNumber", "unixHomeDirectory", "loginShell", "gecos")
+	}
+	return attrs
+}
+
+func (d *Driver) ListUsers(ctx context.Context, q directory.UserQuery) (*directory.PageResult[directory.User], error) {
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+
+	base := q.BaseOU
+	if base == "" {
+		base = d.cfg.LDAP.BaseDN
+	}
+
+	filter := "(&(objectClass=user)(objectCategory=person)(!(objectClass=computer))"
+	if s := strings.TrimSpace(q.Search); s != "" {
+		esc := ldap.EscapeFilter(s)
+		filter += fmt.Sprintf("(|(sAMAccountName=*%s*)(cn=*%s*)(displayName=*%s*)(mail=*%s*)(givenName=*%s*)(sn=*%s*)(department=*%s*)(title=*%s*))",
+			esc, esc, esc, esc, esc, esc, esc, esc)
+	}
+	filter += ")"
+
+	req := ldap.NewSearchRequest(
+		base,
+		ldap.ScopeWholeSubtree,
+		ldap.NeverDerefAliases,
+		0, 0, false,
+		filter,
+		d.userAttrs(),
+		nil,
+	)
+	entries, err := d.cm.SearchPaged(c, req)
+	if err != nil {
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
+			return directory.Paginate([]directory.User{}, q.Page, q.PageSize), nil
+		}
+		return nil, fmt.Errorf("list users: %w", err)
+	}
+
+	users := make([]directory.User, 0, len(entries))
+	for _, e := range entries {
+		u := d.entryToUser(e)
+		switch strings.ToLower(q.Status) {
+		case "enabled":
+			if !u.Enabled {
+				continue
+			}
+		case "disabled":
+			if u.Enabled {
+				continue
+			}
+		case "locked":
+			if !u.Locked {
+				continue
+			}
+		}
+		users = append(users, u)
+	}
+
+	sort.Slice(users, func(i, j int) bool {
+		return strings.ToLower(users[i].Username) < strings.ToLower(users[j].Username)
+	})
+
+	return directory.Paginate(users, q.Page, q.PageSize), nil
+}
+
+func (d *Driver) GetUser(ctx context.Context, dn string) (*directory.User, error) {
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+
+	req := ldap.NewSearchRequest(
+		dn,
+		ldap.ScopeBaseObject,
+		ldap.NeverDerefAliases,
+		1, 10, false,
+		"(objectClass=user)",
+		d.userAttrs(),
+		nil,
+	)
+	res, err := c.Search(req)
+	if err != nil {
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
+			return nil, directory.ErrNotFound
+		}
+		return nil, fmt.Errorf("get user %q: %w", dn, err)
+	}
+	if len(res.Entries) == 0 {
+		return nil, directory.ErrNotFound
+	}
+	u := d.entryToUser(res.Entries[0])
+	return &u, nil
+}
+
+func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (*directory.User, error) {
+	username := strings.TrimSpace(in.Username)
+	if username == "" {
+		return nil, errors.New("username (sAMAccountName) is required")
+	}
+	cn := strings.TrimSpace(in.CN)
+	if cn == "" {
+		cn = strings.TrimSpace(in.DisplayName)
+	}
+	if cn == "" {
+		cn = username
+	}
+	targetOU := strings.TrimSpace(in.TargetOU)
+	if targetOU == "" {
+		targetOU = d.cfg.LDAP.UserBaseDN
+	}
+
+	var c *directory.Conn
+	var err error
+	if in.Password != "" {
+		c, err = d.cm.DialServiceTLS(ctx)
+	} else {
+		c, err = d.cm.DialService(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+
+	// Prepare optional RFC2307 POSIX attributes with strict uniqueness verification.
+	var posixUID, posixGID *int64
+	var homeDir, loginShell, gecos string
+	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 && (in.POSIX != nil || in.AutoAllocatePOSIX) {
+		if in.POSIX != nil {
+			posixUID = in.POSIX.UIDNumber
+			posixGID = in.POSIX.GIDNumber
+			homeDir = strings.TrimSpace(in.POSIX.HomeDirectory)
+			loginShell = strings.TrimSpace(in.POSIX.LoginShell)
+			gecos = strings.TrimSpace(in.POSIX.Gecos)
+		}
+		if posixUID == nil && (in.AutoAllocatePOSIX || d.cfg.POSIX.AutoAllocate) {
+			next, err := directory.AllocateNextPOSIXID(d.cm, c, d.cfg.LDAP.BaseDN, directory.POSIXIDUID, d.cfg.POSIX.UIDMin, d.cfg.POSIX.UIDMax)
+			if err != nil {
+				return nil, err
+			}
+			posixUID = &next
+		}
+		if posixUID != nil {
+			ok, err := directory.CheckPOSIXIDUnique(d.cm, c, d.cfg.LDAP.BaseDN, directory.POSIXIDUID, *posixUID, "")
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, fmt.Errorf("%w: uidNumber %d", directory.ErrDuplicatePOSIXID, *posixUID)
+			}
+		}
+		if posixGID == nil && d.cfg.POSIX.DefaultGID > 0 {
+			g := d.cfg.POSIX.DefaultGID
+			posixGID = &g
+		}
+		if homeDir == "" && posixUID != nil {
+			homeDir = directory.RenderHomeDir(d.cfg.POSIX.HomeDirTemplate, username)
+		}
+		if loginShell == "" && posixUID != nil {
+			loginShell = d.cfg.POSIX.DefaultShell
+		}
+	}
+
+	dn := fmt.Sprintf("CN=%s,%s", ldap.EscapeDN(cn), targetOU)
+	upn := strings.TrimSpace(in.UserPrincipalName)
+	if upn == "" && d.cfg.LDAP.UPNDomain != "" {
+		upn = fmt.Sprintf("%s@%s", username, d.cfg.LDAP.UPNDomain)
+	}
+
+	addReq := ldap.NewAddRequest(dn, nil)
+	addReq.Attribute("objectClass", []string{"top", "person", "organizationalPerson", "user"})
+	addReq.Attribute("cn", []string{cn})
+	addReq.Attribute("sAMAccountName", []string{username})
+	if upn != "" {
+		addReq.Attribute("userPrincipalName", []string{upn})
+	}
+	// Create initially disabled so AD permits setting unicodePwd before enabling.
+	addReq.Attribute("userAccountControl", []string{strconv.Itoa(UACNormalAccount | UACAccountDisable)})
+
+	addOpt := func(attr, val string) {
+		if v := strings.TrimSpace(val); v != "" {
+			addReq.Attribute(attr, []string{v})
+		}
+	}
+	displayName := in.DisplayName
+	if displayName == "" {
+		displayName = cn
+	}
+	addOpt("displayName", displayName)
+	addOpt("givenName", in.GivenName)
+	addOpt("sn", in.Surname)
+	addOpt("mail", in.Email)
+	addOpt("telephoneNumber", in.TelephoneNumber)
+	addOpt("title", in.Title)
+	addOpt("department", in.Department)
+	addOpt("company", in.Company)
+	addOpt("description", in.Description)
+
+	if posixUID != nil {
+		addReq.Attribute("uidNumber", []string{strconv.FormatInt(*posixUID, 10)})
+	}
+	if posixGID != nil {
+		addReq.Attribute("gidNumber", []string{strconv.FormatInt(*posixGID, 10)})
+	}
+	addOpt("unixHomeDirectory", homeDir)
+	addOpt("loginShell", loginShell)
+	addOpt("gecos", gecos)
+
+	if err := c.Add(addReq); err != nil {
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultEntryAlreadyExists) {
+			return nil, directory.ErrAlreadyExists
+		}
+		return nil, fmt.Errorf("create AD user: %w", err)
+	}
+
+	rollback := func() {
+		_ = c.Del(ldap.NewDelRequest(dn, nil))
+	}
+
+	if in.Password != "" {
+		if err := setUnicodePwdOnConn(c, dn, in.Password, in.MustChangePassword); err != nil {
+			rollback()
+			return nil, err
+		}
+	}
+
+	// Set final UAC flags & account expiration.
+	wantEnabled := in.Enabled == nil || *in.Enabled
+	if in.Password == "" {
+		// Samba AD does not permit enabling a user with no password set.
+		wantEnabled = false
+	}
+	uacVal := UACNormalAccount
+	if !wantEnabled {
+		uacVal |= UACAccountDisable
+	}
+	if in.PasswordNeverExp {
+		uacVal |= UACDontExpirePasswd
+	}
+
+	mod := ldap.NewModifyRequest(dn, nil)
+	mod.Replace("userAccountControl", []string{strconv.Itoa(uacVal)})
+	if in.AccountExpires != nil {
+		mod.Replace("accountExpires", []string{TimeToFiletime(*in.AccountExpires)})
+	}
+	if err := c.Modify(mod); err != nil {
+		rollback()
+		return nil, fmt.Errorf("finalize AD user flags: %w", err)
+	}
+
+	for _, groupDN := range in.Groups {
+		groupDN = strings.TrimSpace(groupDN)
+		if groupDN == "" {
+			continue
+		}
+		gmod := ldap.NewModifyRequest(groupDN, nil)
+		gmod.Add("member", []string{dn})
+		if err := c.Modify(gmod); err != nil && !ldap.IsErrorWithCode(err, ldap.LDAPResultAttributeOrValueExists) {
+			return nil, fmt.Errorf("user created (%s) but failed adding to group %q: %w", dn, groupDN, err)
+		}
+	}
+
+	return d.GetUser(ctx, dn)
+}
+
+func (d *Driver) UpdateUser(ctx context.Context, dn string, in directory.UpdateUserInput) (*directory.User, error) {
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+
+	mod := ldap.NewModifyRequest(dn, nil)
+	changes := 0
+	apply := func(attr string, ptr *string) {
+		if ptr == nil {
+			return
+		}
+		changes++
+		val := strings.TrimSpace(*ptr)
+		if val == "" {
+			mod.Replace(attr, []string{})
+		} else {
+			mod.Replace(attr, []string{val})
+		}
+	}
+
+	apply("displayName", in.DisplayName)
+	apply("givenName", in.GivenName)
+	apply("sn", in.Surname)
+	apply("mail", in.Email)
+	apply("telephoneNumber", in.TelephoneNumber)
+	apply("title", in.Title)
+	apply("department", in.Department)
+	apply("company", in.Company)
+	apply("description", in.Description)
+
+	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 && in.POSIX != nil {
+		if in.POSIX.UIDNumber != nil {
+			ok, err := directory.CheckPOSIXIDUnique(d.cm, c, d.cfg.LDAP.BaseDN, directory.POSIXIDUID, *in.POSIX.UIDNumber, dn)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, fmt.Errorf("%w: uidNumber %d", directory.ErrDuplicatePOSIXID, *in.POSIX.UIDNumber)
+			}
+			mod.Replace("uidNumber", []string{strconv.FormatInt(*in.POSIX.UIDNumber, 10)})
+			changes++
+		}
+		if in.POSIX.GIDNumber != nil {
+			mod.Replace("gidNumber", []string{strconv.FormatInt(*in.POSIX.GIDNumber, 10)})
+			changes++
+		}
+		if in.POSIX.HomeDirectory != "" {
+			mod.Replace("unixHomeDirectory", []string{strings.TrimSpace(in.POSIX.HomeDirectory)})
+			changes++
+		}
+		if in.POSIX.LoginShell != "" {
+			mod.Replace("loginShell", []string{strings.TrimSpace(in.POSIX.LoginShell)})
+			changes++
+		}
+		if in.POSIX.Gecos != "" {
+			mod.Replace("gecos", []string{strings.TrimSpace(in.POSIX.Gecos)})
+			changes++
+		}
+	}
+
+	if changes > 0 {
+		if err := c.Modify(mod); err != nil {
+			if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
+				return nil, directory.ErrNotFound
+			}
+			return nil, fmt.Errorf("update user %q: %w", dn, err)
+		}
+	}
+	return d.GetUser(ctx, dn)
+}
+
+func (d *Driver) SetPassword(ctx context.Context, dn, password string, mustChange bool) error {
+	c, err := d.cm.DialServiceTLS(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	return setUnicodePwdOnConn(c, dn, password, mustChange)
+}
+
+func setUnicodePwdOnConn(c *directory.Conn, dn, password string, mustChange bool) error {
+	if err := directory.RequireTLS(c); err != nil {
+		return err
+	}
+	encoded, err := EncodeUnicodePwd(password)
+	if err != nil {
+		return fmt.Errorf("encode unicodePwd: %w", err)
+	}
+	mod := ldap.NewModifyRequest(dn, nil)
+	mod.Replace("unicodePwd", []string{string(encoded)})
+	if mustChange {
+		mod.Replace("pwdLastSet", []string{"0"})
+	}
+	if err := c.Modify(mod); err != nil {
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
+			return directory.ErrNotFound
+		}
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultConstraintViolation) || ldap.IsErrorWithCode(err, ldap.LDAPResultUnwillingToPerform) {
+			return fmt.Errorf("%w: %w", directory.ErrPasswordPolicy, err)
+		}
+		return fmt.Errorf("set unicodePwd: %w", err)
+	}
+	return nil
+}
+
+func (d *Driver) SetUserFlags(ctx context.Context, dn string, flags directory.UACUpdate) error {
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+
+	req := ldap.NewSearchRequest(
+		dn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 10, false,
+		"(objectClass=user)",
+		[]string{"userAccountControl", "sAMAccountName", "objectSid"},
+		nil,
+	)
+	res, err := c.Search(req)
+	if err != nil || len(res.Entries) == 0 {
+		if err != nil && ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
+			return directory.ErrNotFound
+		}
+		return directory.ErrNotFound
+	}
+	entry := res.Entries[0]
+	sid := DecodeObjectSID(entry.GetRawAttributeValue("objectSid"))
+	if flags.Enabled != nil && !*flags.Enabled && d.guard.IsProtected(dn, entry.GetAttributeValue("sAMAccountName"), sid) {
+		return directory.ErrProtectedObject
+	}
+
+	curUAC, _ := strconv.Atoi(entry.GetAttributeValue("userAccountControl"))
+	if curUAC == 0 {
+		curUAC = UACNormalAccount
+	}
+	newUAC := curUAC
+
+	if flags.Enabled != nil {
+		if *flags.Enabled {
+			newUAC &^= UACAccountDisable
+		} else {
+			newUAC |= UACAccountDisable
+		}
+	}
+	if flags.PasswordNeverExp != nil {
+		if *flags.PasswordNeverExp {
+			newUAC |= UACDontExpirePasswd
+		} else {
+			newUAC &^= UACDontExpirePasswd
+		}
+	}
+
+	mod := ldap.NewModifyRequest(dn, nil)
+	changes := 0
+	if newUAC != curUAC {
+		mod.Replace("userAccountControl", []string{strconv.Itoa(newUAC)})
+		changes++
+	}
+	if flags.MustChangePassword != nil {
+		if *flags.MustChangePassword {
+			mod.Replace("pwdLastSet", []string{"0"})
+		} else {
+			mod.Replace("pwdLastSet", []string{"-1"})
+		}
+		changes++
+	}
+	if flags.ClearAccountExpires {
+		mod.Replace("accountExpires", []string{"0"})
+		changes++
+	} else if flags.AccountExpires != nil {
+		mod.Replace("accountExpires", []string{TimeToFiletime(*flags.AccountExpires)})
+		changes++
+	}
+
+	if changes == 0 {
+		return nil
+	}
+	return c.Modify(mod)
+}
+
+func (d *Driver) UnlockUser(ctx context.Context, dn string) error {
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+
+	mod := ldap.NewModifyRequest(dn, nil)
+	mod.Replace("lockoutTime", []string{"0"})
+	if err := c.Modify(mod); err != nil {
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
+			return directory.ErrNotFound
+		}
+		return fmt.Errorf("unlock user: %w", err)
+	}
+	return nil
+}
+
+func (d *Driver) DisableUser(ctx context.Context, dn, archiveOU string) error {
+	u, err := d.GetUser(ctx, dn)
+	if err != nil {
+		return err
+	}
+	if u.Protected {
+		return directory.ErrProtectedObject
+	}
+	disabled := false
+	if err := d.SetUserFlags(ctx, dn, directory.UACUpdate{Enabled: &disabled}); err != nil {
+		return err
+	}
+	if archiveOU != "" && !strings.EqualFold(directory.ParentDN(dn), archiveOU) {
+		if _, err := d.MoveObject(ctx, dn, archiveOU); err != nil {
+			return fmt.Errorf("account disabled but failed moving to archive OU %q: %w", archiveOU, err)
+		}
+	}
+	return nil
+}
+
+func (d *Driver) DeleteUser(ctx context.Context, dn string) error {
+	u, err := d.GetUser(ctx, dn)
+	if err != nil {
+		return err
+	}
+	if u.Protected {
+		return directory.ErrProtectedObject
+	}
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+
+	if err := c.Del(ldap.NewDelRequest(dn, nil)); err != nil {
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
+			return directory.ErrNotFound
+		}
+		return fmt.Errorf("delete user: %w", err)
+	}
+	return nil
+}
+
+func (d *Driver) MoveObject(ctx context.Context, dn, targetOUDN string) (string, error) {
+	if d.guard.IsProtected(dn, "", "") {
+		return "", directory.ErrProtectedObject
+	}
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer c.Close()
+
+	rdn := directory.FirstRDN(dn)
+	req := ldap.NewModifyDNRequest(dn, rdn, true, targetOUDN)
+	if err := c.ModifyDN(req); err != nil {
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
+			return "", directory.ErrNotFound
+		}
+		return "", fmt.Errorf("move object %q to %q: %w", dn, targetOUDN, err)
+	}
+	return fmt.Sprintf("%s,%s", rdn, targetOUDN), nil
+}
+
+func (d *Driver) ListGroups(ctx context.Context, q directory.GroupQuery) (*directory.PageResult[directory.Group], error) {
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+
+	base := q.BaseOU
+	if base == "" {
+		base = d.cfg.LDAP.BaseDN
+	}
+
+	filter := "(&(objectClass=group)"
+	if s := strings.TrimSpace(q.Search); s != "" {
+		esc := ldap.EscapeFilter(s)
+		filter += fmt.Sprintf("(|(cn=*%s*)(sAMAccountName=*%s*)(description=*%s*))", esc, esc, esc)
+	}
+	filter += ")"
+
+	attrs := []string{"dn", "cn", "sAMAccountName", "description", "member", "objectSid"}
+	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 {
+		attrs = append(attrs, "gidNumber")
+	}
+
+	req := ldap.NewSearchRequest(base, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, 0, false, filter, attrs, nil)
+	entries, err := d.cm.SearchPaged(c, req)
+	if err != nil {
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
+			return directory.Paginate([]directory.Group{}, q.Page, q.PageSize), nil
+		}
+		return nil, fmt.Errorf("list groups: %w", err)
+	}
+
+	groups := make([]directory.Group, 0, len(entries))
+	for _, e := range entries {
+		groups = append(groups, d.entryToGroup(e, false))
+	}
+	sort.Slice(groups, func(i, j int) bool {
+		return strings.ToLower(groups[i].Name) < strings.ToLower(groups[j].Name)
+	})
+	return directory.Paginate(groups, q.Page, q.PageSize), nil
+}
+
+func (d *Driver) GetGroup(ctx context.Context, dn string) (*directory.Group, error) {
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+
+	attrs := []string{"dn", "cn", "sAMAccountName", "description", "member", "objectSid"}
+	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 {
+		attrs = append(attrs, "gidNumber")
+	}
+	req := ldap.NewSearchRequest(dn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 10, false, "(objectClass=group)", attrs, nil)
+	res, err := c.Search(req)
+	if err != nil {
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
+			return nil, directory.ErrNotFound
+		}
+		return nil, fmt.Errorf("get group %q: %w", dn, err)
+	}
+	if len(res.Entries) == 0 {
+		return nil, directory.ErrNotFound
+	}
+	g := d.entryToGroup(res.Entries[0], true)
+
+	// Enrich member references with sAMAccountName/displayName/mail.
+	memberList := res.Entries[0].GetAttributeValues("member")
+	g.Members = make([]directory.MemberRef, 0, len(memberList))
+	for _, mdn := range memberList {
+		ref := directory.MemberRef{
+			DN:          mdn,
+			ID:          directory.EncodeDN(mdn),
+			Username:    directory.FirstRDNValue(mdn),
+			DisplayName: directory.FirstRDNValue(mdn),
+		}
+		mreq := ldap.NewSearchRequest(mdn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 5, false, "(objectClass=*)", []string{"sAMAccountName", "displayName", "cn", "mail"}, nil)
+		if mres, err := c.Search(mreq); err == nil && len(mres.Entries) == 1 {
+			me := mres.Entries[0]
+			if sam := me.GetAttributeValue("sAMAccountName"); sam != "" {
+				ref.Username = sam
+			}
+			if disp := me.GetAttributeValue("displayName"); disp != "" {
+				ref.DisplayName = disp
+			} else if cn := me.GetAttributeValue("cn"); cn != "" {
+				ref.DisplayName = cn
+			}
+			ref.Email = me.GetAttributeValue("mail")
+		}
+		g.Members = append(g.Members, ref)
+	}
+	g.MemberCount = len(g.Members)
+	return &g, nil
+}
+
+func (d *Driver) CreateGroup(ctx context.Context, in directory.CreateGroupInput) (*directory.Group, error) {
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		return nil, errors.New("group name is required")
+	}
+	targetOU := strings.TrimSpace(in.TargetOU)
+	if targetOU == "" {
+		targetOU = d.cfg.LDAP.GroupBaseDN
+	}
+
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+
+	var gidNumber *int64
+	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 && (in.GIDNumber != nil || in.AutoAllocatePOSIX) {
+		gidNumber = in.GIDNumber
+		if gidNumber == nil && (in.AutoAllocatePOSIX || d.cfg.POSIX.AutoAllocate) {
+			next, err := directory.AllocateNextPOSIXID(d.cm, c, d.cfg.LDAP.BaseDN, directory.POSIXIDGID, d.cfg.POSIX.GIDMin, d.cfg.POSIX.GIDMax)
+			if err != nil {
+				return nil, err
+			}
+			gidNumber = &next
+		}
+		if gidNumber != nil {
+			ok, err := directory.CheckPOSIXIDUnique(d.cm, c, d.cfg.LDAP.BaseDN, directory.POSIXIDGID, *gidNumber, "")
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, fmt.Errorf("%w: gidNumber %d", directory.ErrDuplicatePOSIXID, *gidNumber)
+			}
+		}
+	}
+
+	dn := fmt.Sprintf("CN=%s,%s", ldap.EscapeDN(name), targetOU)
+	addReq := ldap.NewAddRequest(dn, nil)
+	addReq.Attribute("objectClass", []string{"top", "group"})
+	addReq.Attribute("cn", []string{name})
+	addReq.Attribute("sAMAccountName", []string{name})
+	if desc := strings.TrimSpace(in.Description); desc != "" {
+		addReq.Attribute("description", []string{desc})
+	}
+	if gidNumber != nil {
+		addReq.Attribute("gidNumber", []string{strconv.FormatInt(*gidNumber, 10)})
+	}
+
+	if err := c.Add(addReq); err != nil {
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultEntryAlreadyExists) {
+			return nil, directory.ErrAlreadyExists
+		}
+		return nil, fmt.Errorf("create group: %w", err)
+	}
+	return d.GetGroup(ctx, dn)
+}
+
+func (d *Driver) UpdateGroup(ctx context.Context, dn string, in directory.UpdateGroupInput) (*directory.Group, error) {
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+
+	mod := ldap.NewModifyRequest(dn, nil)
+	changes := 0
+	if in.Description != nil {
+		changes++
+		if v := strings.TrimSpace(*in.Description); v == "" {
+			mod.Replace("description", []string{})
+		} else {
+			mod.Replace("description", []string{v})
+		}
+	}
+	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 && in.GIDNumber != nil {
+		ok, err := directory.CheckPOSIXIDUnique(d.cm, c, d.cfg.LDAP.BaseDN, directory.POSIXIDGID, *in.GIDNumber, dn)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, fmt.Errorf("%w: gidNumber %d", directory.ErrDuplicatePOSIXID, *in.GIDNumber)
+		}
+		mod.Replace("gidNumber", []string{strconv.FormatInt(*in.GIDNumber, 10)})
+		changes++
+	}
+	if changes > 0 {
+		if err := c.Modify(mod); err != nil {
+			if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
+				return nil, directory.ErrNotFound
+			}
+			return nil, fmt.Errorf("update group: %w", err)
+		}
+	}
+	return d.GetGroup(ctx, dn)
+}
+
+func (d *Driver) DeleteGroup(ctx context.Context, dn string) error {
+	g, err := d.GetGroup(ctx, dn)
+	if err != nil {
+		return err
+	}
+	if g.Protected {
+		return directory.ErrProtectedObject
+	}
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	if err := c.Del(ldap.NewDelRequest(dn, nil)); err != nil {
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
+			return directory.ErrNotFound
+		}
+		return fmt.Errorf("delete group: %w", err)
+	}
+	return nil
+}
+
+func (d *Driver) AddGroupMember(ctx context.Context, groupDN, userDN string) error {
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+
+	mod := ldap.NewModifyRequest(groupDN, nil)
+	mod.Add("member", []string{userDN})
+	if err := c.Modify(mod); err != nil {
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultAttributeOrValueExists) {
+			return nil
+		}
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
+			return directory.ErrNotFound
+		}
+		return fmt.Errorf("add member: %w", err)
+	}
+	return nil
+}
+
+func (d *Driver) RemoveGroupMember(ctx context.Context, groupDN, userDN string) error {
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+
+	mod := ldap.NewModifyRequest(groupDN, nil)
+	mod.Delete("member", []string{userDN})
+	if err := c.Modify(mod); err != nil {
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchAttribute) {
+			return nil
+		}
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
+			return directory.ErrNotFound
+		}
+		return fmt.Errorf("remove member: %w", err)
+	}
+	return nil
+}
+
+func (d *Driver) ListOUTree(ctx context.Context, baseDN string) ([]directory.OUNode, error) {
+	if baseDN == "" {
+		baseDN = d.cfg.LDAP.BaseDN
+	}
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+
+	// Fetch all organizationalUnits plus standard top-level AD containers (CN=Users, CN=Computers).
+	req := ldap.NewSearchRequest(
+		baseDN,
+		ldap.ScopeWholeSubtree,
+		ldap.NeverDerefAliases,
+		0, 0, false,
+		"(|(objectClass=organizationalUnit)(&(objectClass=container)(|(cn=Users)(cn=Computers))))",
+		[]string{"dn", "ou", "cn", "description", "objectClass"},
+		nil,
+	)
+	entries, err := d.cm.SearchPaged(c, req)
+	if err != nil {
+		return nil, fmt.Errorf("list OU tree: %w", err)
+	}
+
+	nodes := make([]directory.OUNode, 0, len(entries)+1)
+	root := directory.OUNode{
+		DN:          baseDN,
+		ID:          directory.EncodeDN(baseDN),
+		Name:        baseDN,
+		IsContainer: true,
+		Protected:   true,
+	}
+	nodes = append(nodes, root)
+
+	for _, e := range entries {
+		if strings.EqualFold(e.DN, baseDN) {
+			continue
+		}
+		// Skip deep internal sub-containers under CN=System/CN=Program Data/CN=Builtin.
+		lowerDN := strings.ToLower(e.DN)
+		if strings.Contains(lowerDN, ",cn=system,") || strings.Contains(lowerDN, ",cn=program data,") || strings.Contains(lowerDN, ",cn=builtin,") {
+			continue
+		}
+		name := e.GetAttributeValue("ou")
+		isContainer := false
+		if name == "" {
+			name = e.GetAttributeValue("cn")
+			isContainer = true
+		}
+		nodes = append(nodes, directory.OUNode{
+			DN:          e.DN,
+			ID:          directory.EncodeDN(e.DN),
+			Name:        name,
+			ParentDN:    directory.ParentDN(e.DN),
+			Description: e.GetAttributeValue("description"),
+			IsContainer: isContainer,
+			Protected:   isContainer || d.guard.IsProtected(e.DN, name, ""),
+		})
+	}
+
+	return buildOUTree(nodes, baseDN), nil
+}
+
+func (d *Driver) CreateOU(ctx context.Context, parentDN, name, description string) (*directory.OUNode, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, errors.New("OU name is required")
+	}
+	if parentDN == "" {
+		parentDN = d.cfg.LDAP.BaseDN
+	}
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+
+	dn := fmt.Sprintf("OU=%s,%s", ldap.EscapeDN(name), parentDN)
+	addReq := ldap.NewAddRequest(dn, nil)
+	addReq.Attribute("objectClass", []string{"top", "organizationalUnit"})
+	addReq.Attribute("ou", []string{name})
+	if desc := strings.TrimSpace(description); desc != "" {
+		addReq.Attribute("description", []string{desc})
+	}
+	if err := c.Add(addReq); err != nil {
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultEntryAlreadyExists) {
+			return nil, directory.ErrAlreadyExists
+		}
+		return nil, fmt.Errorf("create OU: %w", err)
+	}
+	return &directory.OUNode{
+		DN:          dn,
+		ID:          directory.EncodeDN(dn),
+		Name:        name,
+		ParentDN:    parentDN,
+		Description: description,
+	}, nil
+}
+
+func (d *Driver) RenameOU(ctx context.Context, dn, newName string) (string, error) {
+	if d.guard.IsProtected(dn, "", "") {
+		return "", directory.ErrProtectedObject
+	}
+	newName = strings.TrimSpace(newName)
+	if newName == "" {
+		return "", errors.New("new OU name is required")
+	}
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer c.Close()
+
+	newRDN := "OU=" + ldap.EscapeDN(newName)
+	req := ldap.NewModifyDNRequest(dn, newRDN, true, "")
+	if err := c.ModifyDN(req); err != nil {
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
+			return "", directory.ErrNotFound
+		}
+		return "", fmt.Errorf("rename OU: %w", err)
+	}
+	return fmt.Sprintf("%s,%s", newRDN, directory.ParentDN(dn)), nil
+}
+
+func (d *Driver) DeleteOU(ctx context.Context, dn string) error {
+	if d.guard.IsProtected(dn, "", "") {
+		return directory.ErrProtectedObject
+	}
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	if err := c.Del(ldap.NewDelRequest(dn, nil)); err != nil {
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
+			return directory.ErrNotFound
+		}
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultNotAllowedOnNonLeaf) {
+			return directory.ErrNotEmpty
+		}
+		return fmt.Errorf("delete OU: %w", err)
+	}
+	return nil
+}
+
+func (d *Driver) NextFreePOSIXID(ctx context.Context, kind directory.POSIXIDKind) (int64, error) {
+	if d.cfg.POSIX.Mode != config.POSIXModeRFC2307 {
+		return 0, directory.ErrUnsupported
+	}
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer c.Close()
+	minID, maxID := d.cfg.POSIX.UIDMin, d.cfg.POSIX.UIDMax
+	if kind == directory.POSIXIDGID {
+		minID, maxID = d.cfg.POSIX.GIDMin, d.cfg.POSIX.GIDMax
+	}
+	return directory.AllocateNextPOSIXID(d.cm, c, d.cfg.LDAP.BaseDN, kind, minID, maxID)
+}
+
+func (d *Driver) CheckPOSIXIDUnique(ctx context.Context, kind directory.POSIXIDKind, id int64, excludeDN string) (bool, error) {
+	if d.cfg.POSIX.Mode != config.POSIXModeRFC2307 {
+		return false, directory.ErrUnsupported
+	}
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer c.Close()
+	return directory.CheckPOSIXIDUnique(d.cm, c, d.cfg.LDAP.BaseDN, kind, id, excludeDN)
+}
+
+func (d *Driver) entryToUser(e *ldap.Entry) directory.User {
+	uac, _ := strconv.Atoi(e.GetAttributeValue("userAccountControl"))
+	sid := DecodeObjectSID(e.GetRawAttributeValue("objectSid"))
+	username := e.GetAttributeValue("sAMAccountName")
+	displayName := e.GetAttributeValue("displayName")
+	if displayName == "" {
+		displayName = e.GetAttributeValue("cn")
+	}
+
+	memberOf := e.GetAttributeValues("memberOf")
+	groups := make([]directory.GroupRef, 0, len(memberOf))
+	for _, gdn := range memberOf {
+		groups = append(groups, directory.GroupRef{
+			DN:   gdn,
+			ID:   directory.EncodeDN(gdn),
+			Name: directory.FirstRDNValue(gdn),
+			Kind: "ad_group",
+		})
+	}
+	sort.Slice(groups, func(i, j int) bool {
+		return strings.ToLower(groups[i].Name) < strings.ToLower(groups[j].Name)
+	})
+
+	u := directory.User{
+		DN:                 e.DN,
+		ID:                 directory.EncodeDN(e.DN),
+		Username:           username,
+		UserPrincipalName:  e.GetAttributeValue("userPrincipalName"),
+		CN:                 e.GetAttributeValue("cn"),
+		DisplayName:        displayName,
+		GivenName:          e.GetAttributeValue("givenName"),
+		Surname:            e.GetAttributeValue("sn"),
+		Email:              e.GetAttributeValue("mail"),
+		TelephoneNumber:    e.GetAttributeValue("telephoneNumber"),
+		Title:              e.GetAttributeValue("title"),
+		Department:         e.GetAttributeValue("department"),
+		Company:            e.GetAttributeValue("company"),
+		Description:        e.GetAttributeValue("description"),
+		OU:                 directory.ParentDN(e.DN),
+		Enabled:            (uac & UACAccountDisable) == 0,
+		Locked:             IsLockedOut(e.GetAttributeValue("msDS-User-Account-Control-Computed"), e.GetAttributeValue("lockoutTime")),
+		PasswordNeverExp:   (uac & UACDontExpirePasswd) != 0,
+		MustChangePassword: e.GetAttributeValue("pwdLastSet") == "0",
+		AccountExpires:     FiletimeToTime(e.GetAttributeValue("accountExpires")),
+		ObjectSID:          sid,
+		Protected:          d.guard.IsProtected(e.DN, username, sid),
+		Groups:             groups,
+	}
+
+	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 {
+		pu := &directory.POSIXUser{
+			HomeDirectory: e.GetAttributeValue("unixHomeDirectory"),
+			LoginShell:    e.GetAttributeValue("loginShell"),
+			Gecos:         e.GetAttributeValue("gecos"),
+		}
+		if v, err := strconv.ParseInt(e.GetAttributeValue("uidNumber"), 10, 64); err == nil {
+			pu.UIDNumber = &v
+		}
+		if v, err := strconv.ParseInt(e.GetAttributeValue("gidNumber"), 10, 64); err == nil {
+			pu.GIDNumber = &v
+		}
+		if pu.UIDNumber != nil || pu.GIDNumber != nil || pu.HomeDirectory != "" || pu.LoginShell != "" || pu.Gecos != "" {
+			u.POSIX = pu
+		}
+	}
+	return u
+}
+
+func (d *Driver) entryToGroup(e *ldap.Entry, _ bool) directory.Group {
+	sid := DecodeObjectSID(e.GetRawAttributeValue("objectSid"))
+	name := e.GetAttributeValue("cn")
+	sam := e.GetAttributeValue("sAMAccountName")
+	if name == "" {
+		name = sam
+	}
+	g := directory.Group{
+		DN:             e.DN,
+		ID:             directory.EncodeDN(e.DN),
+		Name:           name,
+		SAMAccountName: sam,
+		Kind:           "ad_group",
+		Description:    e.GetAttributeValue("description"),
+		OU:             directory.ParentDN(e.DN),
+		ObjectSID:      sid,
+		Protected:      d.guard.IsProtected(e.DN, name, sid) || d.guard.IsProtected(e.DN, sam, sid),
+		MemberCount:    len(e.GetAttributeValues("member")),
+	}
+	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 {
+		if v, err := strconv.ParseInt(e.GetAttributeValue("gidNumber"), 10, 64); err == nil {
+			g.GIDNumber = &v
+		}
+	}
+	return g
+}
+
+func buildOUTree(flat []directory.OUNode, rootDN string) []directory.OUNode {
+	byDN := make(map[string]*directory.OUNode, len(flat))
+	order := make([]string, 0, len(flat))
+	for i := range flat {
+		node := flat[i]
+		key := strings.ToLower(node.DN)
+		if _, exists := byDN[key]; !exists {
+			byDN[key] = &node
+			order = append(order, key)
+		}
+	}
+
+	childrenMap := make(map[string][]string)
+	rootKey := strings.ToLower(rootDN)
+	for _, key := range order {
+		if key == rootKey {
+			continue
+		}
+		parentKey := strings.ToLower(byDN[key].ParentDN)
+		if _, ok := byDN[parentKey]; !ok {
+			parentKey = rootKey
+		}
+		childrenMap[parentKey] = append(childrenMap[parentKey], key)
+	}
+
+	var assemble func(key string) directory.OUNode
+	assemble = func(key string) directory.OUNode {
+		node := *byDN[key]
+		childKeys := childrenMap[key]
+		node.Children = make([]directory.OUNode, 0, len(childKeys))
+		for _, ck := range childKeys {
+			node.Children = append(node.Children, assemble(ck))
+		}
+		sort.Slice(node.Children, func(i, j int) bool {
+			if node.Children[i].IsContainer != node.Children[j].IsContainer {
+				return !node.Children[i].IsContainer
+			}
+			return strings.ToLower(node.Children[i].Name) < strings.ToLower(node.Children[j].Name)
+		})
+		return node
+	}
+
+	if _, ok := byDN[rootKey]; ok {
+		return []directory.OUNode{assemble(rootKey)}
+	}
+	return flat
+}

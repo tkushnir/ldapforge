@@ -1,0 +1,171 @@
+replicaCount: 1
+
+image:
+  repository: timophey73/ldapforge
+  pullPolicy: IfNotPresent
+  tag: ""
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  automount: false
+  annotations: {}
+  name: ""
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+service:
+  type: ClusterIP
+  port: 8080
+
+metrics:
+  # Opt-in Prometheus metrics listener on internal port :9090 (never exposed via Ingress)
+  enabled: false
+  port: 9090
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    labels: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: ldapforge.example.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+pdb:
+  enabled: false
+  minAvailable: 1
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Directory, Auth, Guardrails, and Logging configuration rendered to config.yaml
+config:
+  log:
+    level: info
+    format: json
+  server:
+    externalURL: ""
+    trustedProxies:
+      - "10.0.0.0/8"
+      - "172.16.0.0/12"
+      - "192.168.0.0/16"
+  ldap:
+    driver: "samba-ad" # samba-ad | openldap
+    urls:
+      - "ldaps://dc1.corp.local:636"
+    starttls: false
+    allowInsecure: false
+    insecureSkipVerify: false
+    baseDN: "DC=corp,DC=local"
+    bindDN: "CN=svc-ldapforge,CN=Users,DC=corp,DC=local"
+    userBaseDN: ""
+    groupBaseDN: ""
+    upnDomain: ""
+    pageSize: 500
+    timeout: "10s"
+    openldapGroupClass: "groupOfNames"
+  posix:
+    mode: "disabled" # disabled | rfc2307
+    autoAllocate: true
+    uidMin: 10000
+    uidMax: 60000
+    gidMin: 10000
+    gidMax: 60000
+    defaultShell: "/bin/bash"
+    homeDirTemplate: "/home/{{.Username}}"
+    defaultGID: 0
+  guardrails:
+    archiveOU: ""
+    passwordMinLength: 14
+    protectedObjects: []
+  auth:
+    sessionTTL: "8h"
+    cookieSecure: true
+    ldapEnabled: true
+    oidcEnabled: false
+    oidc:
+      issuerURL: ""
+      clientID: ""
+      redirectURL: ""
+      scopes:
+        - openid
+        - profile
+        - email
+        - groups
+      groupsClaim: "groups"
+      usernameClaim: "preferred_username"
+      displayName: "SSO (OIDC)"
+    rateLimit:
+      requestsPerMinute: 10
+      burst: 5
+
+# Custom CA certificate bundle for LDAPS / StartTLS verification
+tls:
+  # Option 1: reference an existing Secret or ConfigMap containing key "ca.crt"
+  existingCAConfigMap: ""
+  existingCASecret: ""
+  caKey: "ca.crt"
+  # Option 2: inline PEM string
+  caCertPEM: ""
+
+# Secrets (prefer existingSecret in production / GitOps)
+secrets:
+  existingSecret: ""
+  # Keys inside existingSecret (or created Secret)
+  bindPasswordKey: "ldap-bind-password"
+  sessionSecretKey: "session-secret"
+  oidcClientSecretKey: "oidc-client-secret"
+  # Inline values used only when existingSecret is empty
+  bindPassword: "CHANGE-ME-BIND-PASSWORD"
+  sessionSecret: "CHANGE-ME-TO-A-32-CHAR-RANDOM-SECRET!!"
+  oidcClientSecret: ""
+
+# Declarative RBAC roles.yaml (if empty, set roleGroups below)
+rolesYAML: ""
+
+# Simple built-in role bindings used when rolesYAML is empty
+roleGroups:
+  admin:
+    - "LDAPForge-Admins"
+    - "Domain Admins"
+  helpdesk:
+    - "Helpdesk"
+  readonly: []
+
+extraEnv: []

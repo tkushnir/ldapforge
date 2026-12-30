@@ -1,0 +1,17 @@
+LDAPForge has been deployed!
+
+Driver: {{ .Values.config.ldap.driver }}
+Base DN: {{ .Values.config.ldap.baseDN }}
+POSIX Mode: {{ .Values.config.posix.mode }}
+Prometheus Metrics: {{ if .Values.metrics.enabled }}enabled on internal port :{{ .Values.metrics.port }}/metrics{{ else }}disabled (set metrics.enabled=true to enable){{ end }}
+
+{{- if .Values.ingress.enabled }}
+Access the UI at:
+{{- range $host := .Values.ingress.hosts }}
+  http{{ if $.Values.ingress.tls }}s{{ end }}://{{ $host.host }}
+{{- end }}
+{{- else }}
+Port-forward to access locally:
+  kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "ldapforge.fullname" . }} 8080:{{ .Values.service.port }}
+  http://localhost:8080
+{{- end }}

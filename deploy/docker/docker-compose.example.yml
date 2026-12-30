@@ -1,0 +1,54 @@
+# Standalone Docker deployment example (configured purely via environment variables).
+# Prometheus metrics port (:9090) stays disabled unless METRICS_ENABLED=true is set.
+services:
+  ldapforge:
+    image: timophey73/ldapforge:latest
+    container_name: ldapforge
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      LDAP_DRIVER: "samba-ad" # samba-ad | openldap
+      LDAP_URLS: "ldaps://dc1.corp.local:636,ldaps://dc2.corp.local:636"
+      LDAP_CA_CERT_FILE: "/etc/ldapforge/ca.crt"
+      LDAP_BASE_DN: "DC=corp,DC=local"
+      LDAP_BIND_DN: "CN=svc-ldapforge,CN=Users,DC=corp,DC=local"
+      LDAP_BIND_PASSWORD: "${LDAP_BIND_PASSWORD}"
+      # Hybrid POSIX mode: "disabled" (SSSD/RID) or "rfc2307" (stored in directory with uniqueness check)
+      POSIX_MODE: "disabled"
+      POSIX_AUTO_ALLOCATE: "true"
+      POSIX_UID_MIN: "10000"
+      POSIX_UID_MAX: "60000"
+      # Stateless session encryption key (>= 32 chars)
+      SESSION_SECRET: "${SESSION_SECRET}"
+      COOKIE_SECURE: "true"
+      TRUSTED_PROXIES: "172.16.0.0/12,10.0.0.0/8"
+      # Direct LDAP + optional OIDC (Authentik / Authelia)
+      AUTH_LDAP_ENABLED: "true"
+      AUTH_OIDC_ENABLED: "false"
+      # OIDC_ISSUER_URL: "https://auth.corp.local/application/o/ldapforge/"
+      # OIDC_CLIENT_ID: "ldapforge"
+      # OIDC_CLIENT_SECRET: "${OIDC_CLIENT_SECRET}"
+      # OIDC_REDIRECT_URL: "https://ldapforge.corp.local/api/v1/auth/oidc/callback"
+      # OIDC_GROUPS_CLAIM: "groups"
+      # Built-in role bindings (or mount roles.yaml and set ROLES_FILE=/etc/ldapforge/roles.yaml)
+      ROLE_ADMIN_GROUPS: "LDAPForge-Admins,Domain Admins"
+      ROLE_HELPDESK_GROUPS: "Helpdesk"
+      ROLE_READONLY_GROUPS: "Directory-Auditors"
+      # Guardrails
+      ARCHIVE_OU: "OU=Disabled,DC=corp,DC=local"
+      # Prometheus metrics are opt-in and disabled by default
+      METRICS_ENABLED: "false"
+    volumes:
+      - ./ca.crt:/etc/ldapforge/ca.crt:ro
+      # - ./roles.yaml:/etc/ldapforge/roles.yaml:ro
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ldapforge", "--version"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

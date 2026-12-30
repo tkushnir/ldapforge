@@ -1,0 +1,77 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ldapforge.fullname" . }}-config
+  labels:
+    {{- include "ldapforge.labels" . | nindent 4 }}
+data:
+  config.yaml: |
+    server:
+      addr: ":8080"
+      external_url: {{ .Values.config.server.externalURL | quote }}
+      trusted_proxies:
+        {{- toYaml .Values.config.server.trustedProxies | nindent 8 }}
+    metrics:
+      enabled: {{ .Values.metrics.enabled }}
+      addr: {{ printf ":%v" .Values.metrics.port | quote }}
+    log:
+      level: {{ .Values.config.log.level | quote }}
+      format: {{ .Values.config.log.format | quote }}
+    ldap:
+      driver: {{ .Values.config.ldap.driver | quote }}
+      urls:
+        {{- toYaml .Values.config.ldap.urls | nindent 8 }}
+      starttls: {{ .Values.config.ldap.starttls }}
+      allow_insecure: {{ .Values.config.ldap.allowInsecure }}
+      insecure_skip_verify: {{ .Values.config.ldap.insecureSkipVerify }}
+      {{- if or .Values.tls.existingCAConfigMap .Values.tls.existingCASecret .Values.tls.caCertPEM }}
+      ca_cert_file: "/etc/ldapforge/ca/{{ .Values.tls.caKey }}"
+      {{- end }}
+      base_dn: {{ .Values.config.ldap.baseDN | quote }}
+      bind_dn: {{ .Values.config.ldap.bindDN | quote }}
+      user_base_dn: {{ .Values.config.ldap.userBaseDN | quote }}
+      group_base_dn: {{ .Values.config.ldap.groupBaseDN | quote }}
+      upn_domain: {{ .Values.config.ldap.upnDomain | quote }}
+      page_size: {{ .Values.config.ldap.pageSize }}
+      timeout: {{ .Values.config.ldap.timeout | quote }}
+      openldap_group_class: {{ .Values.config.ldap.openldapGroupClass | quote }}
+    posix:
+      mode: {{ .Values.config.posix.mode | quote }}
+      auto_allocate: {{ .Values.config.posix.autoAllocate }}
+      uid_min: {{ .Values.config.posix.uidMin }}
+      uid_max: {{ .Values.config.posix.uidMax }}
+      gid_min: {{ .Values.config.posix.gidMin }}
+      gid_max: {{ .Values.config.posix.gidMax }}
+      default_shell: {{ .Values.config.posix.defaultShell | quote }}
+      home_dir_template: {{ .Values.config.posix.homeDirTemplate | quote }}
+      default_gid: {{ .Values.config.posix.defaultGID }}
+    guardrails:
+      archive_ou: {{ .Values.config.guardrails.archiveOU | quote }}
+      password_min_length: {{ .Values.config.guardrails.passwordMinLength }}
+      protected_objects:
+        {{- toYaml .Values.config.guardrails.protectedObjects | nindent 8 }}
+    auth:
+      session_ttl: {{ .Values.config.auth.sessionTTL | quote }}
+      cookie_secure: {{ .Values.config.auth.cookieSecure }}
+      ldap_enabled: {{ .Values.config.auth.ldapEnabled }}
+      oidc_enabled: {{ .Values.config.auth.oidcEnabled }}
+      oidc:
+        issuer_url: {{ .Values.config.auth.oidc.issuerURL | quote }}
+        client_id: {{ .Values.config.auth.oidc.clientID | quote }}
+        redirect_url: {{ .Values.config.auth.oidc.redirectURL | quote }}
+        scopes:
+          {{- toYaml .Values.config.auth.oidc.scopes | nindent 10 }}
+        groups_claim: {{ .Values.config.auth.oidc.groupsClaim | quote }}
+        username_claim: {{ .Values.config.auth.oidc.usernameClaim | quote }}
+        display_name: {{ .Values.config.auth.oidc.displayName | quote }}
+      rate_limit:
+        requests_per_minute: {{ .Values.config.auth.rateLimit.requestsPerMinute }}
+        burst: {{ .Values.config.auth.rateLimit.burst }}
+  {{- if .Values.rolesYAML }}
+  roles.yaml: |
+    {{- .Values.rolesYAML | nindent 4 }}
+  {{- end }}
+  {{- if and .Values.tls.caCertPEM (not .Values.tls.existingCAConfigMap) (not .Values.tls.existingCASecret) }}
+  {{ .Values.tls.caKey }}: |
+    {{- .Values.tls.caCertPEM | nindent 4 }}
+  {{- end }}

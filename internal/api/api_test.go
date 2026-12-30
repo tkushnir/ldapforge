@@ -1,0 +1,384 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"github.com/tkushnir/ldapforge/internal/audit"
+	"github.com/tkushnir/ldapforge/internal/auth"
+	"github.com/tkushnir/ldapforge/internal/config"
+	"github.com/tkushnir/ldapforge/internal/directory"
+	"github.com/tkushnir/ldapforge/internal/metrics"
+	"github.com/tkushnir/ldapforge/internal/rbac"
+)
+
+type mockDriver struct {
+	users   map[string]directory.User
+	groups  map[string]directory.Group
+	pingErr error
+}
+
+func (m *mockDriver) Name() string { return "samba-ad" }
+func (m *mockDriver) Capabilities() directory.Capabilities {
+	return directory.Capabilities{DriverName: "samba-ad", SupportsUAC: true, SupportsLockout: true, SupportsOUTree: true, GroupKinds: []string{"ad_group"}}
+}
+func (m *mockDriver) Ping(context.Context) error { return m.pingErr }
+func (m *mockDriver) AuthenticateUser(_ context.Context, username, password string) (*directory.AuthIdentity, error) {
+	if password != "goodpass" {
+		return nil, directory.ErrInvalidCredentials
+	}
+	switch username {
+	case "admin":
+		return &directory.AuthIdentity{DN: "CN=Admin,CN=Users,DC=lab,DC=local", Username: "admin", DisplayName: "Admin", Groups: []string{"CN=LDAPForge-Admins,OU=Groups,DC=lab,DC=local"}}, nil
+	case "hrop":
+		return &directory.AuthIdentity{DN: "CN=HR Op,OU=Employees,DC=lab,DC=local", Username: "hrop", DisplayName: "HR Operator", Groups: []string{"CN=HR-Operators,OU=Groups,DC=lab,DC=local"}}, nil
+	default:
+		return &directory.AuthIdentity{DN: "CN=Nobody,CN=Users,DC=lab,DC=local", Username: username, Groups: []string{"Domain Users"}}, nil
+	}
+}
+func (m *mockDriver) ListUsers(_ context.Context, q directory.UserQuery) (*directory.PageResult[directory.User], error) {
+	out := make([]directory.User, 0, len(m.users))
+	for _, u := range m.users {
+		out = append(out, u)
+	}
+	return directory.Paginate(out, q.Page, q.PageSize), nil
+}
+func (m *mockDriver) GetUser(_ context.Context, dn string) (*directory.User, error) {
+	u, ok := m.users[dn]
+	if !ok {
+		return nil, directory.ErrNotFound
+	}
+	return &u, nil
+}
+func (m *mockDriver) CreateUser(_ context.Context, in directory.CreateUserInput) (*directory.User, error) {
+	dn := "CN=" + in.Username + "," + in.TargetOU
+	u := directory.User{DN: dn, ID: directory.EncodeDN(dn), Username: in.Username, DisplayName: in.DisplayName, Email: in.Email, OU: in.TargetOU, Enabled: true}
+	m.users[dn] = u
+	return &u, nil
+}
+func (m *mockDriver) UpdateUser(_ context.Context, dn string, in directory.UpdateUserInput) (*directory.User, error) {
+	u, ok := m.users[dn]
+	if !ok {
+		return nil, directory.ErrNotFound
+	}
+	if in.Email != nil {
+		u.Email = *in.Email
+	}
+	m.users[dn] = u
+	return &u, nil
+}
+func (m *mockDriver) SetPassword(context.Context, string, string, bool) error         { return nil }
+func (m *mockDriver) SetUserFlags(context.Context, string, directory.UACUpdate) error { return nil }
+func (m *mockDriver) UnlockUser(context.Context, string) error                        { return nil }
+func (m *mockDriver) DisableUser(context.Context, string, string) error               { return nil }
+func (m *mockDriver) DeleteUser(_ context.Context, dn string) error {
+	u, ok := m.users[dn]
+	if !ok {
+		return directory.ErrNotFound
+	}
+	if u.Protected {
+		return directory.ErrProtectedObject
+	}
+	delete(m.users, dn)
+	return nil
+}
+func (m *mockDriver) MoveObject(_ context.Context, dn, targetOU string) (string, error) {
+	return directory.FirstRDN(dn) + "," + targetOU, nil
+}
+func (m *mockDriver) ListGroups(_ context.Context, q directory.GroupQuery) (*directory.PageResult[directory.Group], error) {
+	out := make([]directory.Group, 0, len(m.groups))
+	for _, g := range m.groups {
+		out = append(out, g)
+	}
+	return directory.Paginate(out, q.Page, q.PageSize), nil
+}
+func (m *mockDriver) GetGroup(_ context.Context, dn string) (*directory.Group, error) {
+	g, ok := m.groups[dn]
+	if !ok {
+		return nil, directory.ErrNotFound
+	}
+	return &g, nil
+}
+func (m *mockDriver) CreateGroup(_ context.Context, in directory.CreateGroupInput) (*directory.Group, error) {
+	dn := "CN=" + in.Name + "," + in.TargetOU
+	g := directory.Group{DN: dn, ID: directory.EncodeDN(dn), Name: in.Name, Kind: "ad_group", OU: in.TargetOU}
+	m.groups[dn] = g
+	return &g, nil
+}
+func (m *mockDriver) UpdateGroup(ctx context.Context, dn string, _ directory.UpdateGroupInput) (*directory.Group, error) {
+	return m.GetGroup(ctx, dn)
+}
+func (m *mockDriver) DeleteGroup(_ context.Context, dn string) error {
+	delete(m.groups, dn)
+	return nil
+}
+func (m *mockDriver) AddGroupMember(context.Context, string, string) error    { return nil }
+func (m *mockDriver) RemoveGroupMember(context.Context, string, string) error { return nil }
+func (m *mockDriver) ListOUTree(context.Context, string) ([]directory.OUNode, error) {
+	return []directory.OUNode{{DN: "DC=lab,DC=local", ID: directory.EncodeDN("DC=lab,DC=local"), Name: "DC=lab,DC=local", IsContainer: true, Protected: true}}, nil
+}
+func (m *mockDriver) CreateOU(_ context.Context, parent, name, desc string) (*directory.OUNode, error) {
+	dn := "OU=" + name + "," + parent
+	return &directory.OUNode{DN: dn, ID: directory.EncodeDN(dn), Name: name, ParentDN: parent, Description: desc}, nil
+}
+func (m *mockDriver) RenameOU(_ context.Context, dn, newName string) (string, error) {
+	return "OU=" + newName + "," + directory.ParentDN(dn), nil
+}
+func (m *mockDriver) DeleteOU(context.Context, string) error { return nil }
+func (m *mockDriver) NextFreePOSIXID(context.Context, directory.POSIXIDKind) (int64, error) {
+	return 10001, nil
+}
+func (m *mockDriver) CheckPOSIXIDUnique(context.Context, directory.POSIXIDKind, int64, string) (bool, error) {
+	return true, nil
+}
+
+func newTestServer(t *testing.T, auditBuf *bytes.Buffer) (*httptest.Server, *mockDriver) {
+	t.Helper()
+	roles := config.DefaultRoles([]string{"LDAPForge-Admins"}, nil, nil, "OU=Users,DC=lab,DC=local", "OU=Groups,DC=lab,DC=local")
+	roles = append(roles, config.RoleDefinition{
+		Name:        "hr-operator",
+		DisplayName: "HR Operator",
+		MatchGroups: []string{"HR-Operators"},
+		UIMode:      config.UIModeOperator,
+		Capabilities: config.ResourceCapabilities{
+			Users:  []string{config.ActionRead, config.ActionCreate, config.ActionUpdate, config.ActionManageGroups},
+			Groups: []string{config.ActionRead},
+		},
+		Scope: config.RoleScope{
+			AllowedOUs:    []string{"OU=Employees,DC=lab,DC=local"},
+			DefaultUserOU: "OU=Employees,DC=lab,DC=local",
+			AllowedGroups: []string{"All-Staff"},
+			DeniedGroups:  []string{"Domain Admins"},
+		},
+		Fields: config.RoleFields{
+			Users: config.FieldPolicy{
+				Visible:  []string{"username", "displayName", "mail"},
+				Editable: []string{"displayName", "mail"},
+			},
+		},
+	})
+
+	cfg := &config.Config{
+		LDAP: config.LDAPConfig{
+			Driver:      config.DriverSambaAD,
+			BaseDN:      "DC=lab,DC=local",
+			UserBaseDN:  "OU=Users,DC=lab,DC=local",
+			GroupBaseDN: "OU=Groups,DC=lab,DC=local",
+		},
+		Guardrails: config.GuardrailsConfig{PasswordMinLength: 14},
+		Auth: config.AuthConfig{
+			SessionSecret: "0123456789abcdef0123456789abcdef",
+			SessionTTL:    time.Hour,
+			CookieSecure:  false,
+			CookieName:    "ldapforge_session",
+			LDAPEnabled:   true,
+			RateLimit:     config.RateLimitConfig{RequestsPerMinute: 60, Burst: 10},
+		},
+		Roles: roles,
+	}
+
+	aliceDN := "CN=alice,OU=Employees,DC=lab,DC=local"
+	adminDN := "CN=Administrator,CN=Users,DC=lab,DC=local"
+	drv := &mockDriver{
+		users: map[string]directory.User{
+			aliceDN: {DN: aliceDN, ID: directory.EncodeDN(aliceDN), Username: "alice", DisplayName: "Alice", Email: "alice@lab.local", Title: "SecretTitle", OU: "OU=Employees,DC=lab,DC=local", Enabled: true},
+			adminDN: {DN: adminDN, ID: directory.EncodeDN(adminDN), Username: "Administrator", DisplayName: "Administrator", OU: "CN=Users,DC=lab,DC=local", Enabled: true, Protected: true},
+		},
+		groups: map[string]directory.Group{},
+	}
+
+	sm, err := auth.NewSessionManager(cfg.Auth.SessionSecret, cfg.Auth.CookieName, false, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lim := auth.NewLoginLimiter(60, 10)
+	t.Cleanup(lim.Close)
+
+	slogger := slog.New(slog.NewJSONHandler(auditBuf, nil))
+	srv := NewServer(Dependencies{
+		Config:   cfg,
+		Driver:   drv,
+		RBAC:     rbac.NewEngine(roles),
+		Sessions: sm,
+		Limiter:  lim,
+		Audit:    audit.NewLogger(slogger),
+		Metrics:  metrics.New(),
+		Logger:   slogger,
+		WebFS:    fstest.MapFS{"index.html": {Data: []byte("<html>ok</html>")}},
+		Version:  "test",
+	})
+
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return ts, drv
+}
+
+func loginAs(t *testing.T, baseURL, username, password string) ([]*http.Cookie, string) {
+	t.Helper()
+	body, err := json.Marshal(map[string]string{"username": username, "password": password})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Post(baseURL+"/api/v1/auth/login", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("login %s failed: status %d", username, resp.StatusCode)
+	}
+	var csrf string
+	for _, c := range resp.Cookies() {
+		if c.Name == auth.CSRFCookieName {
+			csrf = c.Value
+		}
+	}
+	return resp.Cookies(), csrf
+}
+
+func doReq(t *testing.T, method, url string, cookies []*http.Cookie, csrf string, payload any) *http.Response {
+	t.Helper()
+	var buf bytes.Buffer
+	if payload != nil {
+		if err := json.NewEncoder(&buf).Encode(payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req, err := http.NewRequest(method, url, &buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if csrf != "" {
+		req.Header.Set(auth.CSRFHeaderName, csrf)
+	}
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+func TestAPIRBACGuardrailsAndAuditRedaction(t *testing.T) {
+	var auditBuf bytes.Buffer
+	ts, _ := newTestServer(t, &auditBuf)
+
+	// 1. Probes work unauthenticated
+	resp, err := http.Get(ts.URL + "/readyz")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("/readyz expected 200, got %v %v", resp, err)
+	}
+	resp.Body.Close()
+
+	// 2. Operator login: field masking + blocked field + blocked group + CSRF check
+	opCookies, opCSRF := loginAs(t, ts.URL, "hrop", "goodpass")
+	aliceID := directory.EncodeDN("CN=alice,OU=Employees,DC=lab,DC=local")
+
+	// Missing CSRF on mutation must fail with 403
+	r := doReq(t, http.MethodPatch, ts.URL+"/api/v1/users/"+aliceID, opCookies, "", map[string]string{"mail": "new@lab.local"})
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 without CSRF, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// Visible field masking: Title should be hidden for HR operator
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/users/"+aliceID, opCookies, opCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 getting alice, got %d", r.StatusCode)
+	}
+	var fetched directory.User
+	_ = json.NewDecoder(r.Body).Decode(&fetched)
+	r.Body.Close()
+	if fetched.Title != "" {
+		t.Fatalf("expected Title hidden for HR operator, got %q", fetched.Title)
+	}
+
+	// Disallowed field edit ("title") must fail 403
+	r = doReq(t, http.MethodPatch, ts.URL+"/api/v1/users/"+aliceID, opCookies, opCSRF, map[string]string{"title": "Hacked"})
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 editing disallowed field, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// Allowed field edit ("mail") must succeed 200
+	r = doReq(t, http.MethodPatch, ts.URL+"/api/v1/users/"+aliceID, opCookies, opCSRF, map[string]string{"mail": "alice.new@lab.local"})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 editing allowed mail field, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// Denied group ("Domain Admins") must fail 403
+	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/users/"+aliceID+"/groups", opCookies, opCSRF, map[string]string{
+		"group_dn": "CN=Domain Admins,CN=Users,DC=lab,DC=local",
+	})
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 assigning Domain Admins as operator, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// 3. Admin login: password reset redacts secret in audit log; protected delete blocked; hard delete requires exact confirm_name
+	admCookies, admCSRF := loginAs(t, ts.URL, "admin", "goodpass")
+
+	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/users/"+aliceID+"/password", admCookies, admCSRF, map[string]any{
+		"password":             "TopSecretNewPass99!",
+		"must_change_password": true,
+	})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 resetting password, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	if strings.Contains(auditBuf.String(), "TopSecretNewPass99!") {
+		t.Fatal("SECURITY FAILURE: plaintext password leaked into audit log!")
+	}
+	if !strings.Contains(auditBuf.String(), "[REDACTED]") {
+		t.Fatal("expected [REDACTED] marker in audit log")
+	}
+
+	// Hard delete of Administrator must be rejected (403 protected_object)
+	adminID := directory.EncodeDN("CN=Administrator,CN=Users,DC=lab,DC=local")
+	r = doReq(t, http.MethodDelete, ts.URL+"/api/v1/users/"+adminID, admCookies, admCSRF, map[string]string{"confirm_name": "Administrator"})
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 deleting protected Administrator, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// Hard delete of alice with mismatched confirm_name must fail 400
+	r = doReq(t, http.MethodDelete, ts.URL+"/api/v1/users/"+aliceID, admCookies, admCSRF, map[string]string{"confirm_name": "wrong"})
+	if r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on mismatched confirm_name, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// Hard delete of alice with exact confirm_name succeeds 200
+	r = doReq(t, http.MethodDelete, ts.URL+"/api/v1/users/"+aliceID, admCookies, admCSRF, map[string]string{"confirm_name": "alice"})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 deleting alice, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// RBAC YAML validate endpoint
+	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/rbac/validate", admCookies, admCSRF, map[string]string{
+		"yaml": "roles:\n  - name: ops\n    display_name: Ops\n    match_groups: [Ops]\n    ui_mode: operator\n    capabilities:\n      users: [read]\n    scope:\n      allowed_ous: [\"*\"]\n      allowed_groups: []\n    fields:\n      users:\n        visible: [\"*\"]\n        editable: []\n",
+	})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on rbac validate, got %d", r.StatusCode)
+	}
+	var valRes map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&valRes)
+	r.Body.Close()
+	if valid, _ := valRes["valid"].(bool); !valid {
+		t.Fatalf("expected valid=true, got %+v", valRes)
+	}
+}
