@@ -208,3 +208,244 @@ func TestPOSIXUserPrivateGroupAndRangesOverlap(t *testing.T) {
 		t.Fatal("expected touching UID/GID boundary 20000 to report overlap")
 	}
 }
+
+func TestLoadFromYAMLAndRolesFileAndInlineRolesYAML(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	rolesPath := filepath.Join(dir, "roles.yaml")
+
+	cfgYAML := `
+server:
+  addr: ":8081"
+  external_url: "https://ldapforge.lab.local/"
+  trusted_proxies: ["10.0.0.0/8", "192.168.1.10"]
+ldap:
+  driver: samba-ad
+  urls: ["ldaps://dc1.lab.local:636"]
+  base_dn: "DC=lab,DC=local"
+  bind_dn: "CN=svc,CN=Users,DC=lab,DC=local"
+  bind_password: "YamlPassword123!"
+  page_size: 250
+posix:
+  mode: rfc2307
+  uid_min: 20000
+  uid_max: 29999
+  gid_min: 10000
+  gid_max: 19999
+guardrails:
+  password_min_length: 12
+auth:
+  session_secret: "0123456789abcdef0123456789abcdef"
+  session_ttl: 2h
+  ldap_enabled: true
+  oidc_enabled: true
+  oidc:
+    issuer_url: "https://sso.lab.local"
+    client_id: "ldapforge"
+`
+	rolesYAML := `
+roles:
+  - name: custom-admin
+    display_name: "Custom Admin"
+    match_groups: ["Admins"]
+    ui_mode: tree
+    capabilities:
+      users: [read, create]
+      groups: [read]
+      ous: [read]
+      rbac: [read]
+    scope:
+      allowed_ous: ["*"]
+      allowed_groups: ["*"]
+    fields:
+      users:
+        visible: ["*"]
+        editable: ["*"]
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rolesPath, []byte(rolesYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(cfgPath, rolesPath)
+	if err != nil {
+		t.Fatalf("Load(cfgPath, rolesPath) failed: %v", err)
+	}
+	if cfg.Server.Addr != ":8081" || len(cfg.Server.ParsedTrustedProxies) != 2 {
+		t.Fatalf("unexpected server config: addr=%q proxies=%v", cfg.Server.Addr, cfg.Server.ParsedTrustedProxies)
+	}
+	if cfg.Auth.OIDC.RedirectURL != "https://ldapforge.lab.local/api/v1/auth/oidc/callback" {
+		t.Fatalf("expected derived OIDC redirect URL, got %q", cfg.Auth.OIDC.RedirectURL)
+	}
+	if len(cfg.Roles) != 1 || cfg.Roles[0].Name != "custom-admin" {
+		t.Fatalf("expected roles loaded from file, got %+v", cfg.Roles)
+	}
+
+	// Test ROLES_YAML env fallback when rolesFile is omitted.
+	t.Setenv("ROLES_YAML", rolesYAML)
+	cfg2, err := Load(cfgPath, "")
+	if err != nil || len(cfg2.Roles) != 1 {
+		t.Fatalf("expected ROLES_YAML to load cleanly, err=%v roles=%+v", err, cfg2)
+	}
+
+	// Unknown field in config.yaml must be rejected (KnownFields).
+	badCfgPath := filepath.Join(dir, "bad.yaml")
+	if err := os.WriteFile(badCfgPath, []byte("unknown_top_level: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(badCfgPath, rolesPath); err == nil {
+		t.Fatal("expected unknown YAML field to fail Load")
+	}
+}
+
+func TestConfigValidateAggregatesErrors(t *testing.T) {
+	cfg := defaults()
+	cfg.LDAP.Driver = "unknown"
+	cfg.LDAP.URLs = []string{"://bad-url", "ftp://dc1.lab.local"}
+	cfg.LDAP.CACertPEM = "not-a-valid-pem"
+	cfg.LDAP.PageSize = 0
+	cfg.POSIX.Mode = "bogus"
+	cfg.Auth.SessionSecret = "short"
+	cfg.Auth.SessionTTL = 0
+	cfg.Auth.LDAPEnabled = false
+	cfg.Auth.OIDCEnabled = false
+	cfg.Server.TrustedProxies = []string{"not-an-ip", "10.0.0.0/99"}
+	cfg.Guardrails.PasswordMinLength = 4
+
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("expected validation failure")
+	}
+	msg := err.Error()
+	for _, want := range []string{
+		"ldap.driver",
+		"invalid URL",
+		"unsupported scheme",
+		"valid PEM",
+		"ldap.base_dn",
+		"ldap.bind_dn",
+		"ldap.bind_password",
+		"ldap.page_size",
+		"posix.mode",
+		"session_secret",
+		"session_ttl",
+		"at least one authentication method",
+		"invalid IP",
+		"invalid CIDR",
+		"password_min_length",
+		"at least one role",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("expected %q in validation error:\n%s", want, msg)
+		}
+	}
+
+	// Verify OIDC required fields and POSIX range bounds.
+	cfg2 := defaults()
+	cfg2.LDAP.URLs = []string{"ldaps://dc1.lab.local:636"}
+	cfg2.LDAP.BaseDN = "DC=lab,DC=local"
+	cfg2.LDAP.BindDN = "CN=svc,DC=lab,DC=local"
+	cfg2.LDAP.BindPassword = "pw"
+	cfg2.POSIX.Mode = POSIXModeRFC2307
+	cfg2.POSIX.UIDMin = 50000
+	cfg2.POSIX.UIDMax = 10000
+	cfg2.POSIX.GIDMin = 0
+	cfg2.POSIX.GIDMax = 10000
+	cfg2.Auth.SessionSecret = "0123456789abcdef0123456789abcdef"
+	cfg2.Auth.OIDCEnabled = true
+	cfg2.Roles = DefaultRoles([]string{"Admins"}, nil, []string{"Auditors"}, "OU=U,DC=lab,DC=local", "OU=G,DC=lab,DC=local")
+
+	err2 := cfg2.Validate()
+	if err2 == nil {
+		t.Fatal("expected OIDC and POSIX range validation failure")
+	}
+	for _, want := range []string{"posix uid range invalid", "posix gid range invalid", "issuer_url", "client_id", "redirect_url"} {
+		if !strings.Contains(err2.Error(), want) {
+			t.Errorf("expected %q in error:\n%s", want, err2.Error())
+		}
+	}
+}
+
+func TestConfigEnvParseErrors(t *testing.T) {
+	t.Run("invalid bool", func(t *testing.T) {
+		t.Setenv("LDAP_STARTTLS", "notabool")
+		if _, err := Load("", ""); err == nil || !strings.Contains(err.Error(), "LDAP_STARTTLS") {
+			t.Fatalf("expected LDAP_STARTTLS error, got %v", err)
+		}
+	})
+	t.Run("invalid int64", func(t *testing.T) {
+		t.Setenv("POSIX_UID_MIN", "abc")
+		if _, err := Load("", ""); err == nil || !strings.Contains(err.Error(), "POSIX_UID_MIN") {
+			t.Fatalf("expected POSIX_UID_MIN error, got %v", err)
+		}
+	})
+	t.Run("invalid duration", func(t *testing.T) {
+		t.Setenv("SESSION_TTL", "never")
+		if _, err := Load("", ""); err == nil || !strings.Contains(err.Error(), "SESSION_TTL") {
+			t.Fatalf("expected SESSION_TTL error, got %v", err)
+		}
+	})
+	t.Run("missing secret file", func(t *testing.T) {
+		t.Setenv("LDAP_BIND_PASSWORD_FILE", filepath.Join(t.TempDir(), "does-not-exist"))
+		if _, err := Load("", ""); err == nil || !strings.Contains(err.Error(), "LDAP_BIND_PASSWORD_FILE") {
+			t.Fatalf("expected LDAP_BIND_PASSWORD_FILE error, got %v", err)
+		}
+	})
+}
+
+func TestRolesValidateErrorCases(t *testing.T) {
+	if err := (&RolesConfig{}).Validate(); err == nil {
+		t.Fatal("expected empty RolesConfig to fail validation")
+	}
+
+	rc := &RolesConfig{
+		Roles: []RoleDefinition{
+			{Name: "   "},
+			{
+				Name:        "dup",
+				MatchGroups: []string{},
+				UIMode:      "invalid",
+				Capabilities: ResourceCapabilities{
+					Users:  []string{"bad_user_cap"},
+					Groups: []string{"bad_group_cap"},
+					OUs:    []string{"bad_ou_cap"},
+					RBAC:   []string{"bad_rbac_cap"},
+				},
+			},
+			{
+				Name:        "DUP",
+				MatchGroups: []string{"G"},
+				UIMode:      UIModeTree,
+				Scope:       RoleScope{AllowedOUs: []string{"*"}},
+				Fields:      RoleFields{Users: FieldPolicy{Visible: []string{"*"}}},
+			},
+		},
+	}
+	err := rc.Validate()
+	if err == nil {
+		t.Fatal("expected RolesConfig validation failure")
+	}
+	msg := err.Error()
+	for _, want := range []string{
+		"name is required",
+		"duplicate role name",
+		"match_groups must not be empty",
+		"ui_mode must be",
+		"unknown users capability",
+		"unknown groups capability",
+		"unknown ous capability",
+		"unknown rbac capability",
+		"scope.allowed_ous must not be empty",
+		"fields.users.visible must not be empty",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("expected %q in roles validation error:\n%s", want, msg)
+		}
+	}
+
+	if _, err := ParseRolesYAML([]byte("roles:\n  - unknown_field: 1\n")); err == nil {
+		t.Fatal("expected unknown field in ParseRolesYAML to fail")
+	}
+}

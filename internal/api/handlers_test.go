@@ -1,0 +1,675 @@
+package api
+
+import (
+	"bytes"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"github.com/tkushnir/ldapforge/internal/audit"
+	"github.com/tkushnir/ldapforge/internal/auth"
+	"github.com/tkushnir/ldapforge/internal/config"
+	"github.com/tkushnir/ldapforge/internal/directory"
+	"github.com/tkushnir/ldapforge/internal/metrics"
+	"github.com/tkushnir/ldapforge/internal/rbac"
+)
+
+func TestAPIPublicProbesAuthConfigLogoutAndLoginFailures(t *testing.T) {
+	var auditBuf bytes.Buffer
+	ts, drv := newTestServer(t, &auditBuf)
+
+	// /healthz returns 200 ok.
+	resp, err := http.Get(ts.URL + "/healthz")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /healthz, got resp=%v err=%v", resp, err)
+	}
+	resp.Body.Close()
+
+	// /readyz returns 503 when Ping fails.
+	drv.pingErr = errors.New("dc unreachable")
+	resp, err = http.Get(ts.URL + "/readyz")
+	if err != nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on failing /readyz, got resp=%v err=%v", resp, err)
+	}
+	resp.Body.Close()
+	drv.pingErr = nil
+
+	// /api/v1/auth/config exposes driver and auth methods.
+	resp, err = http.Get(ts.URL + "/api/v1/auth/config")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/v1/auth/config, got resp=%v err=%v", resp, err)
+	}
+	var authCfg map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&authCfg)
+	resp.Body.Close()
+	if authCfg["driver"] != "samba-ad" || authCfg["ldap_enabled"] != true || authCfg["oidc_enabled"] != false {
+		t.Fatalf("unexpected auth config: %+v", authCfg)
+	}
+
+	// Unauthenticated private route -> 401.
+	resp, err = http.Get(ts.URL + "/api/v1/me")
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated /api/v1/me, got resp=%v err=%v", resp, err)
+	}
+	resp.Body.Close()
+
+	// Bad login payloads -> 400.
+	resp = doReq(t, http.MethodPost, ts.URL+"/api/v1/auth/login", nil, "", map[string]string{"username": "", "password": ""})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty credentials, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Invalid credentials -> 401.
+	resp = doReq(t, http.MethodPost, ts.URL+"/api/v1/auth/login", nil, "", map[string]string{"username": "admin", "password": "wrong"})
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong password, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Authenticated user with no matching role -> 403.
+	resp = doReq(t, http.MethodPost, ts.URL+"/api/v1/auth/login", nil, "", map[string]string{"username": "nobody", "password": "goodpass"})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for unmatched role, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Logout clears cookies and records audit event.
+	cookies, csrf := loginAs(t, ts.URL, "admin")
+	resp = doReq(t, http.MethodPost, ts.URL+"/api/v1/auth/logout", cookies, csrf, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on logout, got %d", resp.StatusCode)
+	}
+	if len(resp.Cookies()) < 2 {
+		t.Fatalf("expected cleared cookies on logout, got %d", len(resp.Cookies()))
+	}
+	resp.Body.Close()
+	if !strings.Contains(auditBuf.String(), `"action":"auth.logout"`) {
+		t.Fatalf("expected auth.logout audit event, got: %s", auditBuf.String())
+	}
+
+	// OIDC endpoints when OIDC is disabled.
+	noRedirectClient := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err = noRedirectClient.Get(ts.URL + "/api/v1/auth/oidc/login")
+	if err != nil || resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on disabled OIDC login, got resp=%v err=%v", resp, err)
+	}
+	resp.Body.Close()
+	resp, err = noRedirectClient.Get(ts.URL + "/api/v1/auth/oidc/callback")
+	if err != nil || resp.StatusCode != http.StatusFound || !strings.Contains(resp.Header.Get("Location"), "oidc_disabled") {
+		t.Fatalf("expected redirect to oidc_disabled, got status=%v loc=%q err=%v", resp.StatusCode, resp.Header.Get("Location"), err)
+	}
+	resp.Body.Close()
+}
+
+func TestAPILDAPDisabledRateLimitAndRevokedRoleSession(t *testing.T) {
+	roles := config.DefaultRoles([]string{"LDAPForge-Admins"}, nil, nil, "OU=Users,DC=lab,DC=local", "OU=Groups,DC=lab,DC=local")
+	cfg := &config.Config{
+		LDAP: config.LDAPConfig{Driver: config.DriverSambaAD, BaseDN: "DC=lab,DC=local"},
+		Auth: config.AuthConfig{
+			SessionSecret: "0123456789abcdef0123456789abcdef",
+			SessionTTL:    time.Hour,
+			CookieName:    "ldapforge_session",
+			LDAPEnabled:   false,
+		},
+		Roles: roles,
+	}
+	sm, err := auth.NewSessionManager(cfg.Auth.SessionSecret, cfg.Auth.CookieName, false, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lim := auth.NewLoginLimiter(1, 1)
+	defer lim.Close()
+
+	var auditBuf bytes.Buffer
+	slogger := slog.New(slog.NewJSONHandler(&auditBuf, nil))
+	srv := NewServer(Dependencies{
+		Config:   cfg,
+		Driver:   &mockDriver{users: map[string]directory.User{}, groups: map[string]directory.Group{}},
+		RBAC:     rbac.NewEngine(roles),
+		Sessions: sm,
+		Limiter:  lim,
+		Audit:    audit.NewLogger(slogger),
+		Metrics:  metrics.New(),
+		Logger:   slogger,
+		Version:  "test",
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// LDAP login disabled -> 403.
+	r := doReq(t, http.MethodPost, ts.URL+"/api/v1/auth/login", nil, "", map[string]string{"username": "admin", "password": "goodpass"})
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when LDAP auth disabled, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// Enable LDAP auth and verify rate limiting returns 429 on 2nd request (burst=1).
+	cfg.Auth.LDAPEnabled = true
+	r1 := doReq(t, http.MethodPost, ts.URL+"/api/v1/auth/login", nil, "", map[string]string{"username": "admin", "password": "wrong"})
+	r1.Body.Close()
+	r2 := doReq(t, http.MethodPost, ts.URL+"/api/v1/auth/login", nil, "", map[string]string{"username": "admin", "password": "wrong"})
+	if r2.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on rate-limited login, got %d", r2.StatusCode)
+	}
+	r2.Body.Close()
+
+	// Valid encrypted session whose groups match no role -> 403 and cookies cleared.
+	tok, err := sm.Encode(auth.Session{Username: "revoked", AuthMethod: "ldap", Groups: []string{"NoRoleGroup"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r3 := doReq(t, http.MethodGet, ts.URL+"/api/v1/me", []*http.Cookie{{Name: cfg.Auth.CookieName, Value: tok}}, "", nil)
+	if r3.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for session without role, got %d", r3.StatusCode)
+	}
+	r3.Body.Close()
+}
+
+func TestAPIOIDCLoginAndCallbackFlow(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var currentGroups []string
+	var idpSrv *httptest.Server
+	var lastNonce string
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                                idpSrv.URL,
+			"authorization_endpoint":                idpSrv.URL + "/authorize",
+			"token_endpoint":                        idpSrv.URL + "/token",
+			"jwks_uri":                              idpSrv.URL + "/jwks",
+			"id_token_signing_alg_values_supported": []string{"RS256"},
+		})
+	})
+	mux.HandleFunc("/jwks", func(w http.ResponseWriter, _ *http.Request) {
+		pub := &key.PublicKey
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]any{{
+				"kty": "RSA",
+				"kid": "k1",
+				"use": "sig",
+				"alg": "RS256",
+				"n":   base64.RawURLEncoding.EncodeToString(pub.N.Bytes()),
+				"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(pub.E)).Bytes()),
+			}},
+		})
+	})
+	mux.HandleFunc("/token", func(w http.ResponseWriter, _ *http.Request) {
+		hdr, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT", "kid": "k1"})
+		pay, _ := json.Marshal(map[string]any{
+			"iss":                idpSrv.URL,
+			"sub":                "oidc-user-1",
+			"aud":                "ldapforge-app",
+			"nonce":              lastNonce,
+			"iat":                time.Now().Unix(),
+			"exp":                time.Now().Add(5 * time.Minute).Unix(),
+			"preferred_username": "ssoadmin",
+			"name":               "SSO Admin",
+			"email":              "ssoadmin@lab.local",
+			"groups":             currentGroups,
+		})
+		signingInput := base64.RawURLEncoding.EncodeToString(hdr) + "." + base64.RawURLEncoding.EncodeToString(pay)
+		digest := sha256.Sum256([]byte(signingInput))
+		sig, _ := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
+		idToken := signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "tok",
+			"token_type":   "Bearer",
+			"expires_in":   300,
+			"id_token":     idToken,
+		})
+	})
+	idpSrv = httptest.NewServer(mux)
+	defer idpSrv.Close()
+
+	oidcProv, err := auth.NewOIDCProvider(t.Context(), config.OIDCConfig{
+		IssuerURL:     idpSrv.URL,
+		ClientID:      "ldapforge-app",
+		ClientSecret:  "secret",
+		RedirectURL:   "http://localhost/api/v1/auth/oidc/callback",
+		GroupsClaim:   "groups",
+		UsernameClaim: "preferred_username",
+	})
+	if err != nil {
+		t.Fatalf("NewOIDCProvider: %v", err)
+	}
+
+	roles := config.DefaultRoles([]string{"LDAPForge-Admins"}, nil, nil, "OU=Users,DC=lab,DC=local", "OU=Groups,DC=lab,DC=local")
+	cfg := &config.Config{
+		LDAP: config.LDAPConfig{Driver: config.DriverSambaAD, BaseDN: "DC=lab,DC=local"},
+		Auth: config.AuthConfig{
+			SessionSecret: "0123456789abcdef0123456789abcdef",
+			SessionTTL:    time.Hour,
+			CookieName:    "ldapforge_session",
+			OIDCEnabled:   true,
+		},
+		Roles: roles,
+	}
+	sm, err := auth.NewSessionManager(cfg.Auth.SessionSecret, cfg.Auth.CookieName, false, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lim := auth.NewLoginLimiter(60, 10)
+	defer lim.Close()
+
+	var auditBuf bytes.Buffer
+	slogger := slog.New(slog.NewJSONHandler(&auditBuf, nil))
+	srv := NewServer(Dependencies{
+		Config:   cfg,
+		Driver:   &mockDriver{users: map[string]directory.User{}, groups: map[string]directory.Group{}},
+		RBAC:     rbac.NewEngine(roles),
+		Sessions: sm,
+		OIDC:     oidcProv,
+		Limiter:  lim,
+		Audit:    audit.NewLogger(slogger),
+		Metrics:  metrics.New(),
+		Logger:   slogger,
+		Version:  "test",
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+	// 1. Start OIDC login -> redirects to IdP with state, nonce, PKCE challenge + sets encrypted state cookie.
+	resp, err := noRedirect.Get(ts.URL + "/api/v1/auth/oidc/login")
+	if err != nil || resp.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 from oidc login, got resp=%v err=%v", resp, err)
+	}
+	locURL, err := url.Parse(resp.Header.Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := locURL.Query().Get("state")
+	lastNonce = locURL.Query().Get("nonce")
+	stateCookies := resp.Cookies()
+	resp.Body.Close()
+	if state == "" || lastNonce == "" || len(stateCookies) == 0 {
+		t.Fatalf("missing OIDC state/nonce/cookie: state=%q nonce=%q cookies=%d", state, lastNonce, len(stateCookies))
+	}
+
+	// 2. Callback error branches.
+	reqErr, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/auth/oidc/callback?error=access_denied", nil)
+	rErr, _ := noRedirect.Do(reqErr)
+	if rErr.StatusCode != http.StatusFound || !strings.Contains(rErr.Header.Get("Location"), "error=access_denied") {
+		t.Fatalf("expected IdP error redirect, got %d %q", rErr.StatusCode, rErr.Header.Get("Location"))
+	}
+	rErr.Body.Close()
+
+	reqNoCookie, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/auth/oidc/callback?state=x&code=y", nil)
+	rNoC, _ := noRedirect.Do(reqNoCookie)
+	if !strings.Contains(rNoC.Header.Get("Location"), "invalid_state") {
+		t.Fatalf("expected invalid_state redirect, got %q", rNoC.Header.Get("Location"))
+	}
+	rNoC.Body.Close()
+
+	reqMismatch, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/auth/oidc/callback?state=wrong&code=y", nil)
+	for _, c := range stateCookies {
+		reqMismatch.AddCookie(c)
+	}
+	rMis, _ := noRedirect.Do(reqMismatch)
+	if !strings.Contains(rMis.Header.Get("Location"), "state_mismatch") {
+		t.Fatalf("expected state_mismatch redirect, got %q", rMis.Header.Get("Location"))
+	}
+	rMis.Body.Close()
+
+	reqNoCode, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/auth/oidc/callback?state="+state, nil)
+	for _, c := range stateCookies {
+		reqNoCode.AddCookie(c)
+	}
+	rNoCode, _ := noRedirect.Do(reqNoCode)
+	if !strings.Contains(rNoCode.Header.Get("Location"), "missing_code") {
+		t.Fatalf("expected missing_code redirect, got %q", rNoCode.Header.Get("Location"))
+	}
+	rNoCode.Body.Close()
+
+	// 3. Callback with unmatched role -> redirects to no_role.
+	currentGroups = []string{"UnrelatedGroup"}
+	reqNoRole, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/auth/oidc/callback?state="+state+"&code=c1", nil)
+	for _, c := range stateCookies {
+		reqNoRole.AddCookie(c)
+	}
+	rNoRole, _ := noRedirect.Do(reqNoRole)
+	if !strings.Contains(rNoRole.Header.Get("Location"), "no_role") {
+		t.Fatalf("expected no_role redirect, got %q", rNoRole.Header.Get("Location"))
+	}
+	rNoRole.Body.Close()
+
+	// 4. Happy path callback -> redirects to "/" and sets usable session cookies.
+	currentGroups = []string{"LDAPForge-Admins"}
+	reqOK, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/auth/oidc/callback?state="+state+"&code=c2", nil)
+	for _, c := range stateCookies {
+		reqOK.AddCookie(c)
+	}
+	rOK, err := noRedirect.Do(reqOK)
+	if err != nil || rOK.StatusCode != http.StatusFound || rOK.Header.Get("Location") != "/" {
+		t.Fatalf("expected 302 to / on OIDC callback success, got status=%v loc=%q err=%v", rOK.StatusCode, rOK.Header.Get("Location"), err)
+	}
+	sessCookies := rOK.Cookies()
+	rOK.Body.Close()
+
+	// Verify /api/v1/me accepts the OIDC session cookie.
+	rMe := doReq(t, http.MethodGet, ts.URL+"/api/v1/me", sessCookies, "", nil)
+	if rMe.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/v1/me with OIDC session, got %d", rMe.StatusCode)
+	}
+	var me map[string]any
+	_ = json.NewDecoder(rMe.Body).Decode(&me)
+	rMe.Body.Close()
+	userObj, _ := me["user"].(map[string]any)
+	if userObj["username"] != "ssoadmin" || userObj["auth_method"] != "oidc" {
+		t.Fatalf("unexpected OIDC /me user: %+v", userObj)
+	}
+}
+
+func TestAPIUserGroupOUPOSIXAndRBACEndpoints(t *testing.T) {
+	var auditBuf bytes.Buffer
+	ts, _ := newTestServer(t, &auditBuf)
+	admCookies, admCSRF := loginAs(t, ts.URL, "admin")
+	opCookies, opCSRF := loginAs(t, ts.URL, "hrop")
+
+	aliceDN := "CN=alice,OU=Employees,DC=lab,DC=local"
+	aliceID := directory.EncodeDN(aliceDN)
+
+	// Invalid user ID -> 400.
+	r := doReq(t, http.MethodGet, ts.URL+"/api/v1/users/!!!not-base64!!!", admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid user id, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// Create user RBAC denials for operator (wrong OU and denied initial group).
+	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/users", opCookies, opCSRF, map[string]any{
+		"username":  "outsider",
+		"target_ou": "OU=IT,DC=lab,DC=local",
+		"password":  "Str0ngPass1234!",
+	})
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 creating user outside operator OU, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/users", opCookies, opCSRF, map[string]any{
+		"username":  "escalated",
+		"target_ou": "OU=Employees,DC=lab,DC=local",
+		"password":  "Str0ngPass1234!",
+		"groups":    []string{"CN=Domain Admins,CN=Users,DC=lab,DC=local"},
+	})
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 creating user with denied initial group, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// UAC, Unlock, Disable (with archive), Move user.
+	pwNever := true
+	r = doReq(t, http.MethodPatch, ts.URL+"/api/v1/users/"+aliceID+"/uac", admCookies, admCSRF, map[string]any{"password_never_expires": pwNever})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on UAC update, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/users/"+aliceID+"/unlock", admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on unlock, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/users/"+aliceID+"/unlock", opCookies, opCSRF, nil)
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for operator unlock, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/users/"+aliceID+"/disable", admCookies, admCSRF, map[string]bool{"move_to_archive": true})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on disable, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/users/"+aliceID+"/move", opCookies, opCSRF, map[string]string{"target_ou": "OU=IT,DC=lab,DC=local"})
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for operator move, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/users/"+aliceID+"/move", admCookies, admCSRF, map[string]string{"target_ou": "OU=IT,DC=lab,DC=local"})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on admin move user, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// Remove user group (operator denied for Domain Admins, admin succeeds).
+	domAdminID := directory.EncodeDN("CN=Domain Admins,CN=Users,DC=lab,DC=local")
+	r = doReq(t, http.MethodDelete, ts.URL+"/api/v1/users/"+aliceID+"/groups/"+domAdminID, opCookies, opCSRF, nil)
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 removing Domain Admins as operator, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(t, http.MethodDelete, ts.URL+"/api/v1/users/"+aliceID+"/groups/"+domAdminID, admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 removing group as admin, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// Groups CRUD + membership + confirm_name deletion guardrail.
+	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/groups", opCookies, opCSRF, map[string]string{"name": "denied-grp"})
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 creating group as operator, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/groups", admCookies, admCSRF, map[string]string{"name": "devs", "description": "Dev team"})
+	if r.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 creating group, got %d", r.StatusCode)
+	}
+	var createdGroup directory.Group
+	_ = json.NewDecoder(r.Body).Decode(&createdGroup)
+	r.Body.Close()
+
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/groups/"+createdGroup.ID, admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 getting group, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(t, http.MethodPatch, ts.URL+"/api/v1/groups/"+createdGroup.ID, admCookies, admCSRF, map[string]string{"description": "Updated"})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 updating group, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/groups/"+createdGroup.ID+"/move", admCookies, admCSRF, map[string]string{"target_ou": "OU=Teams,DC=lab,DC=local"})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 moving group, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/groups/"+createdGroup.ID+"/members", admCookies, admCSRF, map[string]string{"user_id": aliceID})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 adding group member, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(t, http.MethodDelete, ts.URL+"/api/v1/groups/"+createdGroup.ID+"/members/"+aliceID, admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 removing group member, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(t, http.MethodDelete, ts.URL+"/api/v1/groups/"+createdGroup.ID, admCookies, admCSRF, map[string]string{"confirm_name": "wrong"})
+	if r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on mismatched group confirm_name, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(t, http.MethodDelete, ts.URL+"/api/v1/groups/"+createdGroup.ID, admCookies, admCSRF, map[string]string{"confirm_name": "devs"})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 deleting group, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// OU CRUD endpoints + operator 403.
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/ous/tree", admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on OU tree, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/ous", opCookies, opCSRF, map[string]string{"name": "BlockedOU"})
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 creating OU as operator, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/ous", admCookies, admCSRF, map[string]string{"name": "BranchOU", "description": "Branch"})
+	if r.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 creating OU, got %d", r.StatusCode)
+	}
+	var ou directory.OUNode
+	_ = json.NewDecoder(r.Body).Decode(&ou)
+	r.Body.Close()
+
+	r = doReq(t, http.MethodPatch, ts.URL+"/api/v1/ous/"+ou.ID, admCookies, admCSRF, map[string]string{"name": "BranchOU2"})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 renaming OU, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(t, http.MethodDelete, ts.URL+"/api/v1/ous/"+ou.ID, admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 deleting OU, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// POSIX helper endpoints.
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/posix/next-id?type=gid", admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on next-id, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/posix/check-id?type=uid&id=20001&exclude_id="+aliceID, admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on check-id, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/posix/check-id?type=uid&id=notanumber", admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid check-id, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// RBAC matrix (admin 200 vs operator 403) + invalid YAML validation.
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/rbac/matrix", opCookies, opCSRF, nil)
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on rbac matrix as operator, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/rbac/matrix", admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on rbac matrix as admin, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/rbac/validate", admCookies, admCSRF, map[string]string{"yaml": "roles: []"})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on invalid rbac validate payload, got %d", r.StatusCode)
+	}
+	var invalidRes map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&invalidRes)
+	r.Body.Close()
+	if valid, _ := invalidRes["valid"].(bool); valid {
+		t.Fatalf("expected valid=false for empty roles YAML, got %+v", invalidRes)
+	}
+}
+
+func TestAPIWriteDirErrorMappingAndSPARouting(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantCode   string
+	}{
+		{"not found", directory.ErrNotFound, http.StatusNotFound, "not_found"},
+		{"already exists", directory.ErrAlreadyExists, http.StatusConflict, "already_exists"},
+		{"duplicate posix", directory.ErrDuplicatePOSIXID, http.StatusConflict, "duplicate_posix_id"},
+		{"protected", directory.ErrProtectedObject, http.StatusForbidden, "protected_object"},
+		{"tls required", directory.ErrTLSRequired, http.StatusPreconditionFailed, "tls_required"},
+		{"password policy", directory.ErrPasswordPolicy, http.StatusUnprocessableEntity, "password_policy"},
+		{"not empty", directory.ErrNotEmpty, http.StatusConflict, "ou_not_empty"},
+		{"unsupported", directory.ErrUnsupported, http.StatusNotImplemented, "unsupported"},
+		{"generic", errors.New("boom"), http.StatusInternalServerError, "directory_error"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			writeDirError(rec, tc.err)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status=%d, want %d", rec.Code, tc.wantStatus)
+			}
+			var body struct {
+				Error struct {
+					Code string `json:"code"`
+				} `json:"error"`
+			}
+			_ = json.NewDecoder(rec.Body).Decode(&body)
+			if body.Error.Code != tc.wantCode {
+				t.Fatalf("code=%q, want %q", body.Error.Code, tc.wantCode)
+			}
+		})
+	}
+
+	// SPA asset serving, history fallback, and /api/ 404 JSON.
+	srv := NewServer(Dependencies{
+		Config:  &config.Config{},
+		Driver:  &mockDriver{},
+		Metrics: metrics.New(),
+		WebFS: fstest.MapFS{
+			"index.html":    {Data: []byte("<html>spa</html>")},
+			"assets/app.js": {Data: []byte("console.log('ok');")},
+		},
+	})
+	h := srv.Handler()
+
+	recAsset := httptest.NewRecorder()
+	h.ServeHTTP(recAsset, httptest.NewRequest(http.MethodGet, "/assets/app.js", nil))
+	if recAsset.Code != http.StatusOK || !strings.Contains(recAsset.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("unexpected static asset response: code=%d cache=%q", recAsset.Code, recAsset.Header().Get("Cache-Control"))
+	}
+
+	recRoute := httptest.NewRecorder()
+	h.ServeHTTP(recRoute, httptest.NewRequest(http.MethodGet, "/users/some-id", nil))
+	if recRoute.Code != http.StatusOK || !strings.Contains(recRoute.Body.String(), "<html>spa</html>") || recRoute.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("unexpected SPA fallback response: code=%d cache=%q body=%q", recRoute.Code, recRoute.Header().Get("Cache-Control"), recRoute.Body.String())
+	}
+
+	recAPI404 := httptest.NewRecorder()
+	h.ServeHTTP(recAPI404, httptest.NewRequest(http.MethodGet, "/api/v1/does-not-exist", nil))
+	if recAPI404.Code != http.StatusNotFound || !strings.Contains(recAPI404.Body.String(), `"not_found"`) {
+		t.Fatalf("expected JSON 404 for unknown /api/ path, got code=%d body=%q", recAPI404.Code, recAPI404.Body.String())
+	}
+}

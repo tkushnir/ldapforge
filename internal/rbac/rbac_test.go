@@ -104,3 +104,85 @@ func TestUnmatchedGroupsDenied(t *testing.T) {
 		t.Fatalf("expected nil policy for unmatched groups, got %+v", p)
 	}
 }
+
+func TestAllRolesGroupOURBACAndNilPolicyChecks(t *testing.T) {
+	eng := NewEngine(testRoles())
+	all := eng.AllRoles()
+	if len(all) != 4 {
+		t.Fatalf("expected 4 configured roles, got %d", len(all))
+	}
+	// Mutating returned slice must not affect engine state.
+	all[0].Name = "mutated"
+	if eng.AllRoles()[0].Name == "mutated" {
+		t.Fatal("AllRoles must return a defensive copy")
+	}
+
+	// Nil policy must deny everything safely.
+	var nilPolicy *EffectivePolicy
+	if nilPolicy.CanUser(config.ActionRead, "") ||
+		nilPolicy.CanGroup(config.ActionRead, "") ||
+		nilPolicy.CanOU(config.ActionRead, "") ||
+		nilPolicy.CanRBAC(config.ActionRead) ||
+		nilPolicy.CanManageGroupMembership("", "", "") ||
+		nilPolicy.CanEditUserField("", "mail") ||
+		nilPolicy.IsFieldVisible("mail") {
+		t.Fatal("nil EffectivePolicy must deny every check")
+	}
+
+	// Admin matched by CN ("Domain Admins") with mixed whitespace/case.
+	adm := eng.Resolve([]string{"  ", "cn = Domain Admins , cn = Users , dc = lab , dc = local"})
+	if adm == nil {
+		t.Fatal("expected admin policy matched via normalized DN/CN")
+	}
+	if !adm.CanGroup(config.ActionCreate, "OU=Groups,DC=lab,DC=local") || !adm.CanGroup(config.ActionDelete, "") {
+		t.Error("expected admin CanGroup to allow create/delete")
+	}
+	if !adm.CanOU(config.ActionCreate, "OU=Sub,OU=Employees,DC=lab,DC=local") || !adm.CanOU(config.ActionDelete, "") {
+		t.Error("expected admin CanOU to allow create/delete")
+	}
+	if !adm.CanRBAC(config.ActionRead) || !adm.CanRBAC(config.ActionExport) {
+		t.Error("expected admin CanRBAC read & export")
+	}
+	if !adm.IsFieldVisible("anything") || !adm.CanEditUserField("CN=x,OU=Any,DC=lab,DC=local", "anything") {
+		t.Error("expected wildcard field access for admin")
+	}
+
+	// Read-only auditor can read groups/OUs/RBAC but cannot write or export.
+	ro := eng.Resolve([]string{"Auditors"})
+	if ro == nil {
+		t.Fatal("expected readonly policy")
+	}
+	if !ro.CanGroup(config.ActionRead, "OU=Groups,DC=lab,DC=local") || ro.CanGroup(config.ActionCreate, "OU=Groups,DC=lab,DC=local") {
+		t.Error("unexpected readonly CanGroup permissions")
+	}
+	if !ro.CanOU(config.ActionRead, "OU=Employees,DC=lab,DC=local") || ro.CanOU(config.ActionRename, "OU=Employees,DC=lab,DC=local") {
+		t.Error("unexpected readonly CanOU permissions")
+	}
+	if !ro.CanRBAC(config.ActionRead) || ro.CanRBAC(config.ActionExport) {
+		t.Error("unexpected readonly CanRBAC permissions")
+	}
+	if ro.CanEditUserField("CN=Alice,OU=Employees,DC=lab,DC=local", "mail") {
+		t.Error("readonly must not edit user fields")
+	}
+
+	// Operator OU-scoped checks on groups, OUs, fields, and membership.
+	op := eng.Resolve([]string{"HR-Operators"})
+	if op == nil {
+		t.Fatal("expected operator policy")
+	}
+	if op.CanGroup(config.ActionRead, "OU=IT,DC=lab,DC=local") {
+		t.Error("operator must not read groups outside AllowedOUs when targetDN is given")
+	}
+	if !op.CanGroup(config.ActionRead, "CN=Team,OU=Employees,DC=lab,DC=local") {
+		t.Error("operator should read groups inside AllowedOUs")
+	}
+	if op.CanOU(config.ActionRead, "OU=Employees,DC=lab,DC=local") {
+		t.Error("operator has no OU capabilities")
+	}
+	if op.CanManageGroupMembership("CN=Bob,OU=IT,DC=lab,DC=local", "CN=All-Staff,OU=Groups,DC=lab,DC=local", "") {
+		t.Error("operator must not manage group membership for user outside AllowedOUs")
+	}
+	if op.CanEditUserField("CN=Bob,OU=IT,DC=lab,DC=local", "mail") {
+		t.Error("operator must not edit user fields outside AllowedOUs")
+	}
+}

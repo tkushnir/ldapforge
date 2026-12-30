@@ -88,7 +88,15 @@ func (s *mockLDAPServer) handleConn(conn net.Conn) {
 
 		switch opTag {
 		case 0x60: // BindRequest
-			_, _ = conn.Write(encodeLDAPResult(msgID, 0x61, 0, ""))
+			br := bytes.NewReader(opBody)
+			skipTLV(br) // version
+			skipTLV(br) // name
+			_, pwBytes, _ := readTLV(br)
+			code := byte(0)
+			if string(pwBytes) == "wrong-pass" {
+				code = byte(ldap.LDAPResultInvalidCredentials)
+			}
+			_, _ = conn.Write(encodeLDAPResult(msgID, 0x61, code, ""))
 		case 0x42: // UnbindRequest
 			return
 		case 0x68: // AddRequest
@@ -96,9 +104,27 @@ func (s *mockLDAPServer) handleConn(conn net.Conn) {
 		case 0x66: // ModifyRequest
 			_, _ = conn.Write(encodeLDAPResult(msgID, 0x67, 0, ""))
 		case 0x4a: // DelRequest (APPLICATION 10, primitive)
-			dn := string(opBody)
+			dnKey := strings.ToLower(string(opBody))
 			s.mu.Lock()
-			delete(s.entries, strings.ToLower(dn))
+			if _, ok := s.entries[dnKey]; !ok {
+				s.mu.Unlock()
+				_, _ = conn.Write(encodeLDAPResult(msgID, 0x6b, byte(ldap.LDAPResultNoSuchObject), "no such object"))
+				continue
+			}
+			hasChild := false
+			suffix := "," + dnKey
+			for k := range s.entries {
+				if strings.HasSuffix(k, suffix) {
+					hasChild = true
+					break
+				}
+			}
+			if hasChild {
+				s.mu.Unlock()
+				_, _ = conn.Write(encodeLDAPResult(msgID, 0x6b, byte(ldap.LDAPResultNotAllowedOnNonLeaf), "not empty"))
+				continue
+			}
+			delete(s.entries, dnKey)
 			s.mu.Unlock()
 			_, _ = conn.Write(encodeLDAPResult(msgID, 0x6b, 0, ""))
 		case 0x6c: // ModifyDNRequest
@@ -284,6 +310,33 @@ func matchBERFilter(tag byte, body []byte, e mockLDAPEntry) bool {
 			if strings.EqualFold(k, attr) {
 				for _, v := range vals {
 					if strings.EqualFold(v, want) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	case 0xa4: // substrings
+		r := bytes.NewReader(body)
+		_, attrBytes, err1 := readTLV(r)
+		_, subSeq, err2 := readTLV(r)
+		if err1 != nil || err2 != nil {
+			return false
+		}
+		attr := string(attrBytes)
+		var needle string
+		sr := bytes.NewReader(subSeq)
+		for sr.Len() > 0 {
+			_, part, err := readTLV(sr)
+			if err != nil {
+				break
+			}
+			needle = strings.ToLower(string(part))
+		}
+		for k, vals := range e.Attrs {
+			if strings.EqualFold(k, attr) {
+				for _, v := range vals {
+					if strings.Contains(strings.ToLower(v), needle) {
 						return true
 					}
 				}
@@ -750,5 +803,195 @@ func TestPOSIXUserPrivateGroupMode(t *testing.T) {
 	}
 	if *dave.POSIX.UIDNumber != 10004 || *dave.POSIX.GIDNumber != 10004 {
 		t.Fatalf("expected dave uidNumber=10004 gidNumber=10004, got uid=%d gid=%d", *dave.POSIX.UIDNumber, *dave.POSIX.GIDNumber)
+	}
+}
+
+func TestSambaADAuthListingsOUTreeAndGuardrails(t *testing.T) {
+	dc1 := newMockLDAPServer(t)
+	dc1.mu.Lock()
+	dc1.entries[""] = mockLDAPEntry{
+		DN: "",
+		Attrs: map[string][]string{
+			"objectClass":          {"top"},
+			"defaultNamingContext": {"DC=lab,DC=local"},
+		},
+	}
+	dc1.entries[strings.ToLower("OU=Users,DC=lab,DC=local")] = mockLDAPEntry{
+		DN:    "OU=Users,DC=lab,DC=local",
+		Attrs: map[string][]string{"objectClass": {"top", "organizationalUnit"}, "ou": {"Users"}},
+	}
+	dc1.entries[strings.ToLower("CN=Users,DC=lab,DC=local")] = mockLDAPEntry{
+		DN:    "CN=Users,DC=lab,DC=local",
+		Attrs: map[string][]string{"objectClass": {"top", "container"}, "cn": {"Users"}},
+	}
+	dc1.entries[strings.ToLower("CN=Hidden,CN=System,DC=lab,DC=local")] = mockLDAPEntry{
+		DN:    "CN=Hidden,CN=System,DC=lab,DC=local",
+		Attrs: map[string][]string{"objectClass": {"top", "organizationalUnit"}, "ou": {"Hidden"}},
+	}
+	dc1.entries[strings.ToLower("CN=alice,OU=Users,DC=lab,DC=local")] = mockLDAPEntry{
+		DN: "CN=alice,OU=Users,DC=lab,DC=local",
+		Attrs: map[string][]string{
+			"objectClass":        {"top", "person", "organizationalPerson", "user"},
+			"objectCategory":     {"person"},
+			"cn":                 {"alice"},
+			"sAMAccountName":     {"alice"},
+			"displayName":        {"Alice Active"},
+			"mail":               {"alice@lab.local"},
+			"userAccountControl": {"512"},
+			"uidNumber":          {"10001"},
+			"gidNumber":          {"10001"},
+			"memberOf":           {"CN=Admins,OU=Groups,DC=lab,DC=local"},
+		},
+	}
+	dc1.entries[strings.ToLower("CN=bob,OU=Users,DC=lab,DC=local")] = mockLDAPEntry{
+		DN: "CN=bob,OU=Users,DC=lab,DC=local",
+		Attrs: map[string][]string{
+			"objectClass":                        {"top", "person", "organizationalPerson", "user"},
+			"objectCategory":                     {"person"},
+			"cn":                                 {"bob"},
+			"sAMAccountName":                     {"bob"},
+			"userAccountControl":                 {"514"}, // disabled
+			"msDS-User-Account-Control-Computed": {"16"},  // locked
+		},
+	}
+	dc1.entries[strings.ToLower("CN=Administrator,CN=Users,DC=lab,DC=local")] = mockLDAPEntry{
+		DN: "CN=Administrator,CN=Users,DC=lab,DC=local",
+		Attrs: map[string][]string{
+			"objectClass":        {"top", "person", "organizationalPerson", "user"},
+			"cn":                 {"Administrator"},
+			"sAMAccountName":     {"Administrator"},
+			"userAccountControl": {"512"},
+		},
+	}
+	dc1.entries[strings.ToLower("CN=Admins,OU=Groups,DC=lab,DC=local")] = mockLDAPEntry{
+		DN: "CN=Admins,OU=Groups,DC=lab,DC=local",
+		Attrs: map[string][]string{
+			"objectClass":    {"top", "group"},
+			"cn":             {"Admins"},
+			"sAMAccountName": {"Admins"},
+			"description":    {"Admin group"},
+			"member":         {"CN=alice,OU=Users,DC=lab,DC=local"},
+		},
+	}
+	dc1.mu.Unlock()
+
+	drv := newMockDriver(t, []string{dc1.URL()}, config.FailoverModePriority)
+	ctx := t.Context()
+
+	// Metadata, New, Ping.
+	iface, err := New(drv.cfg, drv.cm, drv.guard)
+	if err != nil || iface.Name() != config.DriverSambaAD || !iface.Capabilities().SupportsUAC {
+		t.Fatalf("unexpected New/Capabilities: err=%v caps=%+v", err, iface.Capabilities())
+	}
+	if err := drv.Ping(ctx); err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+
+	// AuthenticateUser (valid & invalid credentials).
+	ident, err := drv.AuthenticateUser(ctx, "alice", "good-pass")
+	if err != nil || ident.Username != "alice" || len(ident.Groups) == 0 {
+		t.Fatalf("AuthenticateUser(alice) failed: ident=%+v err=%v", ident, err)
+	}
+	if _, err := drv.AuthenticateUser(ctx, "alice", "wrong-pass"); !errors.Is(err, directory.ErrInvalidCredentials) {
+		t.Fatalf("expected ErrInvalidCredentials, got %v", err)
+	}
+	if _, err := drv.AuthenticateUser(ctx, "ghost", "good-pass"); !errors.Is(err, directory.ErrInvalidCredentials) {
+		t.Fatalf("expected ErrInvalidCredentials for unknown user, got %v", err)
+	}
+
+	// ListUsers filters: enabled, disabled, locked, POSIX with/without, search, All.
+	enabledRes, err := drv.ListUsers(ctx, directory.UserQuery{Status: "enabled", POSIX: "with", Search: "ali", All: true})
+	if err != nil || enabledRes.Total != 1 || enabledRes.Items[0].Username != "alice" {
+		t.Fatalf("ListUsers(enabled+with) unexpected: %+v (err=%v)", enabledRes, err)
+	}
+	disabledRes, err := drv.ListUsers(ctx, directory.UserQuery{Status: "disabled", POSIX: "without"})
+	if err != nil || disabledRes.Total != 1 || disabledRes.Items[0].Username != "bob" {
+		t.Fatalf("ListUsers(disabled+without) unexpected: %+v (err=%v)", disabledRes, err)
+	}
+	lockedRes, err := drv.ListUsers(ctx, directory.UserQuery{Status: "locked"})
+	if err != nil || lockedRes.Total != 1 || lockedRes.Items[0].Username != "bob" {
+		t.Fatalf("ListUsers(locked) unexpected: %+v (err=%v)", lockedRes, err)
+	}
+
+	// GetUser found & ErrNotFound.
+	if u, err := drv.GetUser(ctx, "CN=alice,OU=Users,DC=lab,DC=local"); err != nil || u.Username != "alice" {
+		t.Fatalf("GetUser(alice): u=%+v err=%v", u, err)
+	}
+	if _, err := drv.GetUser(ctx, "CN=missing,OU=Users,DC=lab,DC=local"); !errors.Is(err, directory.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+
+	// SetPassword over plain ldap:// must refuse with ErrTLSRequired.
+	if err := drv.SetPassword(ctx, "CN=alice,OU=Users,DC=lab,DC=local", "Str0ngPass!", false); !errors.Is(err, directory.ErrTLSRequired) {
+		t.Fatalf("expected ErrTLSRequired on plain SetPassword, got %v", err)
+	}
+
+	// SetUserFlags disabling protected Administrator -> ErrProtectedObject; normal user Unlock & Move work.
+	disabled := false
+	if err := drv.SetUserFlags(ctx, "CN=Administrator,CN=Users,DC=lab,DC=local", directory.UACUpdate{Enabled: &disabled}); !errors.Is(err, directory.ErrProtectedObject) {
+		t.Fatalf("expected ErrProtectedObject disabling Administrator, got %v", err)
+	}
+	if err := drv.UnlockUser(ctx, "CN=bob,OU=Users,DC=lab,DC=local"); err != nil {
+		t.Fatalf("UnlockUser: %v", err)
+	}
+	if _, err := drv.MoveObject(ctx, "CN=Administrator,CN=Users,DC=lab,DC=local", "OU=Users,DC=lab,DC=local"); !errors.Is(err, directory.ErrProtectedObject) {
+		t.Fatalf("expected ErrProtectedObject moving Administrator, got %v", err)
+	}
+	if newDN, err := drv.MoveObject(ctx, "CN=bob,OU=Users,DC=lab,DC=local", "CN=Users,DC=lab,DC=local"); err != nil || newDN != "CN=bob,CN=Users,DC=lab,DC=local" {
+		t.Fatalf("MoveObject(bob): dn=%q err=%v", newDN, err)
+	}
+
+	// ListGroups, GetGroup (with member enrichment), AddGroupMember, RemoveGroupMember.
+	grps, err := drv.ListGroups(ctx, directory.GroupQuery{Search: "adm", All: true})
+	if err != nil || grps.Total != 1 {
+		t.Fatalf("ListGroups unexpected: %+v (err=%v)", grps, err)
+	}
+	gFull, err := drv.GetGroup(ctx, "CN=Admins,OU=Groups,DC=lab,DC=local")
+	if err != nil || gFull.MemberCount != 1 || gFull.Members[0].Username != "alice" || gFull.Members[0].Email != "alice@lab.local" {
+		t.Fatalf("GetGroup member enrichment unexpected: %+v (err=%v)", gFull, err)
+	}
+	if err := drv.AddGroupMember(ctx, gFull.DN, "CN=bob,CN=Users,DC=lab,DC=local"); err != nil {
+		t.Fatalf("AddGroupMember: %v", err)
+	}
+	if err := drv.RemoveGroupMember(ctx, gFull.DN, "CN=bob,CN=Users,DC=lab,DC=local"); err != nil {
+		t.Fatalf("RemoveGroupMember: %v", err)
+	}
+
+	// ListOUTree skips CN=System and orders OUs before containers; CreateOU / RenameOU / DeleteOU + ErrNotEmpty.
+	tree, err := drv.ListOUTree(ctx, "")
+	if err != nil || len(tree) != 1 || len(tree[0].Children) != 2 {
+		t.Fatalf("unexpected OU tree: %+v (err=%v)", tree, err)
+	}
+	if tree[0].Children[0].IsContainer || !tree[0].Children[1].IsContainer {
+		t.Fatalf("expected OUs sorted before containers: %+v", tree[0].Children)
+	}
+	ou, err := drv.CreateOU(ctx, "OU=Users,DC=lab,DC=local", "SubTeam", "Sub")
+	if err != nil {
+		t.Fatalf("CreateOU: %v", err)
+	}
+	renamedOU, err := drv.RenameOU(ctx, ou.DN, "SubTeam2")
+	if err != nil || renamedOU != "OU=SubTeam2,OU=Users,DC=lab,DC=local" {
+		t.Fatalf("RenameOU: dn=%q err=%v", renamedOU, err)
+	}
+	// OU=Users has child OU=SubTeam2 and CN=alice -> DeleteOU returns ErrNotEmpty.
+	if err := drv.DeleteOU(ctx, "OU=Users,DC=lab,DC=local"); !errors.Is(err, directory.ErrNotEmpty) {
+		t.Fatalf("expected ErrNotEmpty deleting OU=Users, got %v", err)
+	}
+	if err := drv.DeleteOU(ctx, renamedOU); err != nil {
+		t.Fatalf("DeleteOU(SubTeam2): %v", err)
+	}
+
+	// describeADObjectKind coverage for all AD objectClass types.
+	if got := describeADObjectKind([]string{"top", "person", "user", "computer"}); got != "computer" {
+		t.Errorf("expected computer, got %q", got)
+	}
+	if got := describeADObjectKind([]string{"top", "group"}); got != "group" {
+		t.Errorf("expected group, got %q", got)
+	}
+	if got := describeADObjectKind([]string{"top", "organizationalUnit"}); got != "OU" {
+		t.Errorf("expected OU, got %q", got)
+	}
+	if got := describeADObjectKind([]string{"top"}); got != "object" {
+		t.Errorf("expected object, got %q", got)
 	}
 }

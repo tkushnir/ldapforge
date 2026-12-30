@@ -97,12 +97,36 @@ func TestOpenLDAPLiveIntegration(t *testing.T) {
 		t.Fatalf("unexpected identity: %+v", ident)
 	}
 
-	// OU CRUD
+	// OU CRUD + RenameOU + ListOUTree
 	ou, err := drv.CreateOU(ctx, "ou=employees,dc=lab,dc=local", "inttestou", "Temp OU")
 	if err != nil {
 		t.Fatalf("CreateOU failed: %v", err)
 	}
-	defer func() { _ = drv.DeleteOU(ctx, ou.DN) }()
+	renamedOU, err := drv.RenameOU(ctx, ou.DN, "inttestou2")
+	if err != nil {
+		t.Fatalf("RenameOU failed: %v", err)
+	}
+	defer func() { _ = drv.DeleteOU(ctx, renamedOU) }()
+
+	tree, err := drv.ListOUTree(ctx, "")
+	if err != nil || len(tree) == 0 {
+		t.Fatalf("ListOUTree failed: tree=%+v err=%v", tree, err)
+	}
+	foundOU := false
+	var walkOU func(nodes []directory.OUNode)
+	walkOU = func(nodes []directory.OUNode) {
+		for _, n := range nodes {
+			if strings.EqualFold(n.DN, renamedOU) {
+				foundOU = true
+				return
+			}
+			walkOU(n.Children)
+		}
+	}
+	walkOU(tree)
+	if !foundOU {
+		t.Fatalf("expected renamed OU %q in ListOUTree", renamedOU)
+	}
 
 	// User CRUD with RFC 3062 password modify over StartTLS + auto POSIX UID
 	u, err := drv.CreateUser(ctx, directory.CreateUserInput{
@@ -111,7 +135,7 @@ func TestOpenLDAPLiveIntegration(t *testing.T) {
 		GivenName:         "Open",
 		Surname:           "Tester",
 		Email:             "oltest@lab.local",
-		TargetOU:          ou.DN,
+		TargetOU:          renamedOU,
 		Password:          "OpenLdapPass123!",
 		AutoAllocatePOSIX: true,
 	})
@@ -127,16 +151,77 @@ func TestOpenLDAPLiveIntegration(t *testing.T) {
 		t.Fatalf("new OpenLDAP user failed to bind: %v", err)
 	}
 
+	// Verify ListUsers filtering and SetPassword rotation over StartTLS.
+	listedUsers, err := drv.ListUsers(ctx, directory.UserQuery{
+		BaseOU: renamedOU,
+		Search: "oltest",
+		Status: "enabled",
+		POSIX:  "with",
+		All:    true,
+	})
+	if err != nil || listedUsers.Total != 1 || listedUsers.Items[0].Username != "oltestuser" {
+		t.Fatalf("ListUsers filtered unexpected: %+v (err=%v)", listedUsers, err)
+	}
+	if err := drv.SetPassword(ctx, u.DN, "RotatedOpenLdap99!", false); err != nil {
+		t.Fatalf("SetPassword failed: %v", err)
+	}
+	if _, err := drv.AuthenticateUser(ctx, "oltestuser", "OpenLdapPass123!"); !errors.Is(err, directory.ErrInvalidCredentials) {
+		t.Fatalf("expected old OpenLDAP password rejected, got %v", err)
+	}
+	if _, err := drv.AuthenticateUser(ctx, "oltestuser", "RotatedOpenLdap99!"); err != nil {
+		t.Fatalf("expected new OpenLDAP password accepted, got %v", err)
+	}
+
+	// Verify non-empty OU deletion fails with ErrNotEmpty.
+	if err := drv.DeleteOU(ctx, renamedOU); !errors.Is(err, directory.ErrNotEmpty) {
+		t.Fatalf("expected ErrNotEmpty deleting non-empty OpenLDAP OU, got %v", err)
+	}
+
+	// Verify per-user UPG mode assigns gidNumber == uidNumber.
+	upgTrue := true
+	upgUser, err := drv.CreateUser(ctx, directory.CreateUserInput{
+		Username:          "olupguser",
+		TargetOU:          renamedOU,
+		Password:          "OpenLdapPass123!",
+		AutoAllocatePOSIX: true,
+		UserPrivateGroup:  &upgTrue,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(UPG) failed: %v", err)
+	}
+	if upgUser.POSIX == nil || upgUser.POSIX.UIDNumber == nil || upgUser.POSIX.GIDNumber == nil ||
+		*upgUser.POSIX.UIDNumber != *upgUser.POSIX.GIDNumber {
+		_ = drv.DeleteUser(ctx, upgUser.DN)
+		t.Fatalf("expected UPG gidNumber == uidNumber, got %+v", upgUser.POSIX)
+	}
+	if err := drv.DeleteUser(ctx, upgUser.DN); err != nil {
+		t.Fatalf("DeleteUser(UPG) failed: %v", err)
+	}
+
 	// Duplicate UID check
 	dup := *u.POSIX.UIDNumber
 	if _, err := drv.CreateUser(ctx, directory.CreateUserInput{
 		Username: "oldup",
-		TargetOU: ou.DN,
+		TargetOU: renamedOU,
 		Password: "OpenLdapPass123!",
 		POSIX:    &directory.POSIXUser{UIDNumber: &dup},
 	}); !errors.Is(err, directory.ErrDuplicatePOSIXID) {
 		t.Fatalf("expected ErrDuplicatePOSIXID, got %v", err)
 	}
+
+	// Verify MoveObject moves user out and back.
+	movedDN, err := drv.MoveObject(ctx, u.DN, "ou=employees,dc=lab,dc=local")
+	if err != nil {
+		t.Fatalf("MoveObject out failed: %v", err)
+	}
+	if uMoved, err := drv.GetUser(ctx, movedDN); err != nil || uMoved.Username != "oltestuser" {
+		t.Fatalf("GetUser after MoveObject failed: u=%+v err=%v", uMoved, err)
+	}
+	backDN, err := drv.MoveObject(ctx, movedDN, renamedOU)
+	if err != nil {
+		t.Fatalf("MoveObject back failed: %v", err)
+	}
+	u.DN = backDN
 
 	// Verify user-only gidNumber does NOT falsely collide with posixGroup creation
 	userOnlyGID := int64(25556)
@@ -197,6 +282,14 @@ func TestOpenLDAPLiveIntegration(t *testing.T) {
 		if err != nil || fetched.MemberCount != 1 {
 			t.Fatalf("expected 1 member in %s, got %+v (err=%v)", kind, fetched, err)
 		}
+		listed, err := drv.ListGroups(ctx, directory.GroupQuery{Kind: kind, Search: "int-" + kind, All: true})
+		if err != nil || listed.Total != 1 {
+			t.Fatalf("ListGroups(%s) unexpected: %+v (err=%v)", kind, listed, err)
+		}
+		newDesc := "Updated " + kind
+		if updG, err := drv.UpdateGroup(ctx, g.DN, directory.UpdateGroupInput{Description: &newDesc}); err != nil || updG.Description != newDesc {
+			t.Fatalf("UpdateGroup(%s) failed: g=%+v err=%v", kind, updG, err)
+		}
 		if err := drv.RemoveGroupMember(ctx, g.DN, u.DN); err != nil {
 			t.Fatalf("RemoveGroupMember(%s) failed: %v", kind, err)
 		}
@@ -225,6 +318,11 @@ func TestOpenLDAPLiveIntegration(t *testing.T) {
 	}
 	if !uEn.Enabled {
 		t.Fatalf("expected user re-enabled after unlock")
+	}
+
+	// Guardrail: protected bindDN object cannot be moved or deleted.
+	if _, err := drv.MoveObject(ctx, "cn=admin,dc=lab,dc=local", renamedOU); !errors.Is(err, directory.ErrProtectedObject) {
+		t.Fatalf("expected ErrProtectedObject moving bindDN, got %v", err)
 	}
 
 	if err := drv.DeleteUser(ctx, u.DN); err != nil {

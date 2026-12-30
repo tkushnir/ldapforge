@@ -142,6 +142,72 @@ func TestSambaADLiveIntegration(t *testing.T) {
 		t.Fatalf("newly created AD user failed to bind with unicodePwd: %v", err)
 	}
 
+	// Verify ListOUTree includes our renamed OU and ListUsers filters find the created user.
+	tree, err := drv.ListOUTree(ctx, "")
+	if err != nil || len(tree) == 0 {
+		t.Fatalf("ListOUTree failed: tree=%+v err=%v", tree, err)
+	}
+	foundOU := false
+	var walkOU func(nodes []directory.OUNode)
+	walkOU = func(nodes []directory.OUNode) {
+		for _, n := range nodes {
+			if strings.EqualFold(n.DN, renamedDN) {
+				foundOU = true
+				return
+			}
+			walkOU(n.Children)
+		}
+	}
+	walkOU(tree)
+	if !foundOU {
+		t.Fatalf("expected renamed OU %q in ListOUTree", renamedDN)
+	}
+
+	listedUsers, err := drv.ListUsers(ctx, directory.UserQuery{
+		BaseOU: renamedDN,
+		Search: "inttest",
+		Status: "enabled",
+		POSIX:  "with",
+		All:    true,
+	})
+	if err != nil || listedUsers.Total != 1 || listedUsers.Items[0].Username != "inttestuser" {
+		t.Fatalf("ListUsers filtered unexpected: %+v (err=%v)", listedUsers, err)
+	}
+
+	// Verify SetPassword over LDAPS rotates unicodePwd (note: Samba AD's default
+	// "old password allowed period = 60" keeps the immediately prior password valid
+	// for 60 minutes on simple binds, so verify the new password fails before rotation
+	// and succeeds immediately after).
+	if _, err := drv.AuthenticateUser(ctx, "inttestuser", "Rotated!IntTestPass99"); !errors.Is(err, directory.ErrInvalidCredentials) {
+		t.Fatalf("expected new password rejected before SetPassword, got %v", err)
+	}
+	if err := drv.SetPassword(ctx, created.DN, "Rotated!IntTestPass99", false); err != nil {
+		t.Fatalf("SetPassword failed: %v", err)
+	}
+	if _, err := drv.AuthenticateUser(ctx, "inttestuser", "Rotated!IntTestPass99"); err != nil {
+		t.Fatalf("expected new password accepted after SetPassword, got %v", err)
+	}
+	if _, err := drv.AuthenticateUser(ctx, "inttestuser", "DefinitelyWrongPass99!"); !errors.Is(err, directory.ErrInvalidCredentials) {
+		t.Fatalf("expected wrong password rejected after SetPassword, got %v", err)
+	}
+
+	// Verify MoveObject moves user between OUs and rejects protected objects.
+	if _, err := drv.MoveObject(ctx, "CN=Administrator,CN=Users,DC=lab,DC=local", renamedDN); !errors.Is(err, directory.ErrProtectedObject) {
+		t.Fatalf("expected ErrProtectedObject moving Administrator, got %v", err)
+	}
+	movedDN, err := drv.MoveObject(ctx, created.DN, "OU=Employees,DC=lab,DC=local")
+	if err != nil {
+		t.Fatalf("MoveObject to OU=Employees failed: %v", err)
+	}
+	if uMoved, err := drv.GetUser(ctx, movedDN); err != nil || uMoved.Username != "inttestuser" {
+		t.Fatalf("GetUser after MoveObject failed: u=%+v err=%v", uMoved, err)
+	}
+	backDN, err := drv.MoveObject(ctx, movedDN, renamedDN)
+	if err != nil {
+		t.Fatalf("MoveObject back to renamedDN failed: %v", err)
+	}
+	created.DN = backDN
+
 	// Verify duplicate POSIX uidNumber is rejected
 	dupUID := *created.POSIX.UIDNumber
 	_, err = drv.CreateUser(ctx, directory.CreateUserInput{
@@ -224,6 +290,20 @@ func TestSambaADLiveIntegration(t *testing.T) {
 	defer func() { _ = drv.DeleteGroup(ctx, grp.DN) }()
 	if grp.NISDomain != "lab" {
 		t.Fatalf("expected msSFU30NisDomain=lab on created group, got %q", grp.NISDomain)
+	}
+
+	// Verify ListGroups search & UpdateGroup (description + gidNumber).
+	listedGroups, err := drv.ListGroups(ctx, directory.GroupQuery{
+		BaseOU: "OU=Groups,DC=lab,DC=local",
+		Search: "IntTestGroup",
+		All:    true,
+	})
+	if err != nil || listedGroups.Total != 1 || listedGroups.Items[0].Name != "IntTestGroup" {
+		t.Fatalf("ListGroups filtered unexpected: %+v (err=%v)", listedGroups, err)
+	}
+	updatedDesc := "Updated integration group"
+	if updatedGrp, err := drv.UpdateGroup(ctx, grp.DN, directory.UpdateGroupInput{Description: &updatedDesc}); err != nil || updatedGrp.Description != updatedDesc {
+		t.Fatalf("UpdateGroup failed: g=%+v err=%v", updatedGrp, err)
 	}
 
 	// A second group with the same gidNumber MUST be rejected with ErrDuplicatePOSIXID.
