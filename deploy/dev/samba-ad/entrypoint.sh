@@ -20,6 +20,7 @@ if [ ! -f /etc/samba/smb.conf ]; then
     --adminpass="${ADMIN_PASS}" \
     --option="vfs objects = dfs_samba4 acl_tdb" \
     --option="dns forwarder = 1.1.1.1" \
+    --option="dns update command = /bin/true" \
     --option="tls enabled = yes" \
     --option="tls cafile = /var/lib/samba/private/tls/ca.pem" \
     --option="tls certfile = /var/lib/samba/private/tls/cert.pem" \

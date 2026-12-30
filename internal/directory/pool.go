@@ -24,9 +24,13 @@ type Conn struct {
 	IsTLS bool
 }
 
-// Close closes the underlying LDAP connection, ignoring best-effort cleanup errors.
+// Close gracefully unbinds and closes the underlying LDAP connection,
+// ignoring best-effort cleanup errors.
 func (c *Conn) Close() {
-	if c != nil && c.Conn != nil {
+	if c == nil || c.Conn == nil {
+		return
+	}
+	if err := c.Unbind(); err != nil {
 		_ = c.Conn.Close()
 	}
 }
