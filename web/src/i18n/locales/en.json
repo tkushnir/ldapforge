@@ -102,7 +102,7 @@
     "resetPassword": "Reset Password",
     "disableAccount": "Disable Account",
     "enableAccount": "Enable Account",
-    "moveToArchive": "Also move to Archive OU ({{ou}})",
+    "moveToArchive": "Also move to Archive OU",
     "hardDelete": "Permanent Delete (Hard Delete)",
     "hardDeleteWarning": "Deleting a Samba AD user permanently destroys its SID and cannot be undone. Prefer disabling the account unless you are certain.",
     "confirmDeletePrompt": "Type the exact username \"{{name}}\" to confirm permanent deletion:",

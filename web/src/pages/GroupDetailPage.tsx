@@ -6,6 +6,7 @@ import { ArrowLeft, Shield, Trash2, UserPlus, X, CheckCircle2, AlertCircle } fro
 import { api, APIError, hasCap } from '../api/client';
 import { useAuth } from '../auth/AuthContext';
 import { ConfirmDeleteModal } from '../components/ConfirmDeleteModal';
+import { DnText } from '../components/DnText';
 
 export function GroupDetailPage() {
   const { id = '' } = useParams();
@@ -92,11 +93,11 @@ export function GroupDetailPage() {
   return (
     <div className="mx-auto max-w-4xl space-y-6">
       <div className="flex items-start justify-between gap-4">
-        <div className="flex items-start gap-3">
-          <Link to="/groups" className="mt-1 rounded-lg border border-slate-200 bg-white p-2 text-slate-600 hover:bg-slate-50">
+        <div className="flex min-w-0 items-start gap-3">
+          <Link to="/groups" className="mt-1 shrink-0 rounded-lg border border-slate-200 bg-white p-2 text-slate-600 hover:bg-slate-50">
             <ArrowLeft className="h-4 w-4" />
           </Link>
-          <div>
+          <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-2xl font-bold text-slate-900">{g.name}</h1>
               <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700">{g.kind}</span>
@@ -106,7 +107,9 @@ export function GroupDetailPage() {
                 </span>
               )}
             </div>
-            <p className="mt-1 font-mono text-xs text-slate-500 break-all">{g.dn}</p>
+            <p className="mt-1 font-mono text-xs text-slate-500">
+              <DnText dn={g.dn} />
+            </p>
           </div>
         </div>
         {canDelete && (
@@ -129,8 +132,8 @@ export function GroupDetailPage() {
               : 'border-rose-200 bg-rose-50 text-rose-800'
           }`}
         >
-          {notice.kind === 'ok' ? <CheckCircle2 className="h-4 w-4" /> : <AlertCircle className="h-4 w-4" />}
-          <span>{notice.text}</span>
+          {notice.kind === 'ok' ? <CheckCircle2 className="h-4 w-4 shrink-0" /> : <AlertCircle className="h-4 w-4 shrink-0" />}
+          <span className="min-w-0 [overflow-wrap:anywhere]">{notice.text}</span>
         </div>
       )}
 

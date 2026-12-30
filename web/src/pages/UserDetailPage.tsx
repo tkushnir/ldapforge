@@ -22,6 +22,7 @@ import { api, APIError, hasCap, fieldAllowed, OUNode } from '../api/client';
 import { useAuth } from '../auth/AuthContext';
 import { PasswordGeneratorModal } from '../components/PasswordGeneratorModal';
 import { ConfirmDeleteModal } from '../components/ConfirmDeleteModal';
+import { DnText } from '../components/DnText';
 
 function flattenOUs(nodes: OUNode[]): OUNode[] {
   const out: OUNode[] = [];
@@ -233,11 +234,11 @@ export function UserDetailPage() {
     <div className="mx-auto max-w-5xl space-y-6">
       {/* Header */}
       <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="flex items-start gap-3">
-          <Link to="/users" className="mt-1 rounded-lg border border-slate-200 bg-white p-2 text-slate-600 hover:bg-slate-50">
+        <div className="flex min-w-0 items-start gap-3">
+          <Link to="/users" className="mt-1 shrink-0 rounded-lg border border-slate-200 bg-white p-2 text-slate-600 hover:bg-slate-50">
             <ArrowLeft className="h-4 w-4" />
           </Link>
-          <div>
+          <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-2xl font-bold text-slate-900">{u.display_name || u.username}</h1>
               <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700">{u.username}</span>
@@ -259,7 +260,9 @@ export function UserDetailPage() {
                 </span>
               )}
             </div>
-            <p className="mt-1 font-mono text-xs text-slate-500 break-all">{u.dn}</p>
+            <p className="mt-1 font-mono text-xs text-slate-500">
+              <DnText dn={u.dn} />
+            </p>
             {u.object_sid && <p className="font-mono text-[11px] text-slate-400">SID: {u.object_sid}</p>}
           </div>
         </div>
@@ -286,13 +289,13 @@ export function UserDetailPage() {
           }`}
         >
           {notice.kind === 'ok' ? <CheckCircle2 className="h-4 w-4 shrink-0" /> : <AlertCircle className="h-4 w-4 shrink-0" />}
-          <span>{notice.text}</span>
+          <span className="min-w-0 [overflow-wrap:anywhere]">{notice.text}</span>
         </div>
       )}
 
       <div className="grid gap-6 lg:grid-cols-3">
         {/* Left 2 columns: Profile + POSIX + Groups */}
-        <div className="space-y-6 lg:col-span-2">
+        <div className="min-w-0 space-y-6 lg:col-span-2">
           <form onSubmit={handleSaveProfile} className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs space-y-4">
             <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">{t('users.profileSection')}</h2>
             <div className="grid gap-4 sm:grid-cols-2">
@@ -550,7 +553,7 @@ export function UserDetailPage() {
         </div>
 
         {/* Right column: Password Reset, UAC Controls, Move OU, Danger Zone */}
-        <div className="space-y-6">
+        <div className="min-w-0 space-y-6">
           {canResetPw && (
             <form onSubmit={handleResetPassword} className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs space-y-3">
               <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">{t('users.resetPassword')}</h2>
@@ -659,21 +662,27 @@ export function UserDetailPage() {
           )}
 
           {(canDisable || canDelete) && !u.protected && (
-            <section className="rounded-xl border border-rose-200 bg-rose-50/40 p-5 space-y-3">
+            <section className="min-w-0 rounded-xl border border-rose-200 bg-rose-50/40 p-5 space-y-3">
               <h2 className="text-sm font-semibold uppercase tracking-wide text-rose-700">{t('users.dangerZone')}</h2>
               {canDisable && (
                 <>
                   {u.enabled ? (
                     <div className="space-y-2">
                       {me.directory.archive_ou && (
-                        <label className="flex items-start gap-2 text-xs text-slate-700">
+                        <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer">
                           <input
                             type="checkbox"
                             checked={moveToArchive}
                             onChange={(e) => setMoveToArchive(e.target.checked)}
-                            className="mt-0.5 accent-amber-600"
+                            className="mt-0.5 shrink-0 accent-amber-600"
                           />
-                          <span>{t('users.moveToArchive', { ou: me.directory.archive_ou })}</span>
+                          <span className="min-w-0 flex-1 leading-relaxed">
+                            <span className="block">{t('users.moveToArchive')}</span>
+                            <DnText
+                              dn={me.directory.archive_ou}
+                              className="mt-0.5 block font-mono text-[11px] text-slate-500"
+                            />
+                          </span>
                         </label>
                       )}
                       <button

@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next';
 import { Folder, FolderOpen, FolderPlus, Pencil, Trash2, Shield, ChevronRight, ChevronDown, AlertCircle } from 'lucide-react';
 import { api, APIError, hasCap, OUNode } from '../api/client';
 import { useAuth } from '../auth/AuthContext';
+import { DnText } from '../components/DnText';
 
 export function OuTreePage() {
   const { t } = useTranslation();
@@ -22,22 +23,28 @@ export function OuTreePage() {
 
   const treeQ = useQuery({ queryKey: ['ouTree'], queryFn: api.ouTree });
   const activeDN = selected?.dn || me?.directory.base_dn || '';
+  const canReadUsers = hasCap(me?.policy, 'users', 'read');
+  const canReadGroups = hasCap(me?.policy, 'groups', 'read') || hasCap(me?.policy, 'users', 'manage_groups');
 
   const usersQ = useQuery({
     queryKey: ['users', 'byOU', activeDN],
     queryFn: () => api.listUsers({ ou: activeDN, page_size: 100 }),
-    enabled: Boolean(activeDN) && tab === 'users',
+    enabled: Boolean(activeDN) && canReadUsers,
   });
   const groupsQ = useQuery({
     queryKey: ['groups', 'byOU', activeDN],
     queryFn: () => api.listGroups({ ou: activeDN, page_size: 100 }),
-    enabled: Boolean(activeDN) && tab === 'groups',
+    enabled: Boolean(activeDN) && canReadGroups,
   });
 
   if (!me) return null;
   const canCreate = hasCap(me.policy, 'ous', 'create');
   const canRename = hasCap(me.policy, 'ous', 'rename');
   const canDelete = hasCap(me.policy, 'ous', 'delete');
+
+  const activeTab = tab === 'users' && !canReadUsers && canReadGroups ? 'groups' : tab;
+  const usersCount = !canReadUsers ? '—' : usersQ.isLoading ? '…' : usersQ.isError ? '!' : (usersQ.data?.total ?? 0);
+  const groupsCount = !canReadGroups ? '—' : groupsQ.isLoading ? '…' : groupsQ.isError ? '!' : (groupsQ.data?.total ?? 0);
 
   const toggle = (dn: string) => setExpanded((prev) => ({ ...prev, [dn]: !(prev[dn] ?? true) }));
 
@@ -129,14 +136,14 @@ export function OuTreePage() {
 
       {error && (
         <div className="flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
-          <AlertCircle className="h-4 w-4" />
-          <span>{error}</span>
+          <AlertCircle className="h-4 w-4 shrink-0" />
+          <span className="min-w-0 [overflow-wrap:anywhere]">{error}</span>
         </div>
       )}
 
       <div className="grid gap-6 lg:grid-cols-12">
         {/* Tree Panel */}
-        <div className="lg:col-span-5 rounded-xl border border-slate-200 bg-white p-4 shadow-2xs space-y-3">
+        <div className="min-w-0 lg:col-span-5 rounded-xl border border-slate-200 bg-white p-4 shadow-2xs space-y-3">
           {treeQ.isLoading ? (
             <div className="py-8 text-center text-sm text-slate-500">{t('app.loading')}</div>
           ) : (
@@ -145,12 +152,14 @@ export function OuTreePage() {
         </div>
 
         {/* Selected OU Details & Objects */}
-        <div className="lg:col-span-7 space-y-4">
+        <div className="min-w-0 lg:col-span-7 space-y-4">
           <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs space-y-4">
             <div className="flex flex-wrap items-start justify-between gap-2">
-              <div>
-                <h2 className="text-lg font-bold text-slate-900">{selected?.name || me.directory.base_dn}</h2>
-                <p className="font-mono text-xs text-slate-500 break-all">{activeDN}</p>
+              <div className="min-w-0">
+                <h2 className="text-lg font-bold text-slate-900 [overflow-wrap:anywhere]">{selected?.name || me.directory.base_dn}</h2>
+                <p className="font-mono text-xs text-slate-500">
+                  <DnText dn={activeDN} />
+                </p>
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {canCreate && (
@@ -191,7 +200,9 @@ export function OuTreePage() {
 
             {mode === 'create' && (
               <form onSubmit={handleCreateOU} className="rounded-lg border border-indigo-200 bg-indigo-50/40 p-3 space-y-2.5">
-                <div className="text-xs font-semibold text-indigo-900">{t('ous.createOU')} ({activeDN})</div>
+                <div className="text-xs font-semibold text-indigo-900">
+                  {t('ous.createOU')} (<DnText dn={activeDN} className="font-mono font-normal" />)
+                </div>
                 <div className="grid gap-2 sm:grid-cols-2">
                   <input
                     type="text"
@@ -240,25 +251,31 @@ export function OuTreePage() {
                 type="button"
                 onClick={() => setTab('users')}
                 className={`border-b-2 px-3 py-2 text-sm font-medium ${
-                  tab === 'users' ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-slate-500'
+                  activeTab === 'users' ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-slate-500'
                 }`}
               >
-                {t('ous.usersTab')} ({usersQ.data?.total ?? 0})
+                {t('ous.usersTab')} ({usersCount})
               </button>
               <button
                 type="button"
                 onClick={() => setTab('groups')}
                 className={`border-b-2 px-3 py-2 text-sm font-medium ${
-                  tab === 'groups' ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-slate-500'
+                  activeTab === 'groups' ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-slate-500'
                 }`}
               >
-                {t('ous.groupsTab')} ({groupsQ.data?.total ?? 0})
+                {t('ous.groupsTab')} ({groupsCount})
               </button>
             </div>
 
-            {tab === 'users' ? (
+            {activeTab === 'users' ? (
               <div className="divide-y divide-slate-100 text-sm">
-                {(usersQ.data?.items ?? []).length === 0 ? (
+                {usersQ.isLoading ? (
+                  <p className="py-4 text-slate-400">{t('app.loading')}</p>
+                ) : usersQ.isError ? (
+                  <p className="py-4 text-rose-700 [overflow-wrap:anywhere]">
+                    {usersQ.error instanceof Error ? usersQ.error.message : String(usersQ.error)}
+                  </p>
+                ) : (usersQ.data?.items ?? []).length === 0 ? (
                   <p className="py-4 text-slate-400">{t('app.noData')}</p>
                 ) : (
                   usersQ.data!.items.map((u) => (
@@ -278,7 +295,13 @@ export function OuTreePage() {
               </div>
             ) : (
               <div className="divide-y divide-slate-100 text-sm">
-                {(groupsQ.data?.items ?? []).length === 0 ? (
+                {groupsQ.isLoading ? (
+                  <p className="py-4 text-slate-400">{t('app.loading')}</p>
+                ) : groupsQ.isError ? (
+                  <p className="py-4 text-rose-700 [overflow-wrap:anywhere]">
+                    {groupsQ.error instanceof Error ? groupsQ.error.message : String(groupsQ.error)}
+                  </p>
+                ) : (groupsQ.data?.items ?? []).length === 0 ? (
                   <p className="py-4 text-slate-400">{t('app.noData')}</p>
                 ) : (
                   groupsQ.data!.items.map((g) => (
