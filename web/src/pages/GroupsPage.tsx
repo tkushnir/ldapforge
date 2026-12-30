@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next';
 import { Search, Plus, Shield, UsersRound, X, Sparkles } from 'lucide-react';
 import { api, APIError, hasCap } from '../api/client';
 import { useAuth } from '../auth/AuthContext';
+import { Pagination } from '../components/Pagination';
 
 export function GroupsPage() {
   const { t } = useTranslation();
@@ -13,6 +14,7 @@ export function GroupsPage() {
 
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
   const [modalOpen, setModalOpen] = useState(false);
 
   const [name, setName] = useState('');
@@ -24,8 +26,8 @@ export function GroupsPage() {
   const [submitting, setSubmitting] = useState(false);
 
   const q = useQuery({
-    queryKey: ['groups', { search, page }],
-    queryFn: () => api.listGroups({ search, page, page_size: 25 }),
+    queryKey: ['groups', { search, page, pageSize }],
+    queryFn: () => api.listGroups({ search, page, page_size: pageSize }),
   });
 
   if (!me) return null;
@@ -89,52 +91,74 @@ export function GroupsPage() {
       </div>
 
       <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
-        <table className="w-full text-left text-sm">
-          <thead className="border-b border-slate-200 bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-500">
-            <tr>
-              <th className="px-4 py-3">{t('groups.name')}</th>
-              <th className="px-4 py-3">{t('groups.kind')}</th>
-              <th className="px-4 py-3">{t('groups.description')}</th>
-              <th className="px-4 py-3">{t('groups.memberCount')}</th>
-              <th className="px-4 py-3">{t('users.ou')}</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-100">
-            {q.isLoading ? (
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-sm">
+            <thead className="border-b border-slate-200 bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-500">
               <tr>
-                <td colSpan={5} className="px-4 py-8 text-center text-slate-500">{t('app.loading')}</td>
+                <th className="px-4 py-3">{t('groups.name')}</th>
+                <th className="px-4 py-3">{t('groups.kind')}</th>
+                <th className="px-4 py-3">{t('groups.description')}</th>
+                <th className="px-4 py-3">{t('groups.memberCount')}</th>
+                <th className="px-4 py-3">{t('users.ou')}</th>
               </tr>
-            ) : (q.data?.items.length ?? 0) === 0 ? (
-              <tr>
-                <td colSpan={5} className="px-4 py-8 text-center text-slate-500">{t('app.noData')}</td>
-              </tr>
-            ) : (
-              q.data!.items.map((g) => (
-                <tr key={g.id} className="hover:bg-slate-50/80">
-                  <td className="px-4 py-3">
-                    <div className="flex items-center gap-2">
-                      <UsersRound className="h-4 w-4 text-slate-400" />
-                      <Link to={`/groups/${g.id}`} className="font-semibold text-indigo-600 hover:underline">
-                        {g.name}
-                      </Link>
-                      {g.protected && (
-                        <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-50 px-2 py-0.5 text-[11px] text-amber-800 border border-amber-200">
-                          <Shield className="h-2.5 w-2.5" /> {t('users.protected')}
-                        </span>
-                      )}
-                    </div>
-                  </td>
-                  <td className="px-4 py-3">
-                    <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700">{g.kind}</span>
-                  </td>
-                  <td className="px-4 py-3 text-slate-600">{g.description || '—'}</td>
-                  <td className="px-4 py-3 font-mono text-slate-700">{g.member_count}</td>
-                  <td className="px-4 py-3 font-mono text-xs text-slate-500 max-w-xs truncate" title={g.ou}>{g.ou}</td>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {q.isLoading ? (
+                <tr>
+                  <td colSpan={5} className="px-4 py-8 text-center text-slate-500">{t('app.loading')}</td>
                 </tr>
-              ))
-            )}
-          </tbody>
-        </table>
+              ) : q.isError ? (
+                <tr>
+                  <td colSpan={5} className="px-4 py-8 text-center text-rose-700 [overflow-wrap:anywhere]">
+                    {q.error instanceof Error ? q.error.message : String(q.error)}
+                  </td>
+                </tr>
+              ) : (q.data?.items.length ?? 0) === 0 ? (
+                <tr>
+                  <td colSpan={5} className="px-4 py-8 text-center text-slate-500">{t('app.noData')}</td>
+                </tr>
+              ) : (
+                q.data!.items.map((g) => (
+                  <tr key={g.id} className="hover:bg-slate-50/80">
+                    <td className="px-4 py-3">
+                      <div className="flex items-center gap-2">
+                        <UsersRound className="h-4 w-4 text-slate-400" />
+                        <Link to={`/groups/${g.id}`} className="font-semibold text-indigo-600 hover:underline">
+                          {g.name}
+                        </Link>
+                        {g.protected && (
+                          <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-50 px-2 py-0.5 text-[11px] text-amber-800 border border-amber-200">
+                            <Shield className="h-2.5 w-2.5" /> {t('users.protected')}
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="px-4 py-3">
+                      <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700">{g.kind}</span>
+                    </td>
+                    <td className="px-4 py-3 text-slate-600">{g.description || '—'}</td>
+                    <td className="px-4 py-3 font-mono text-slate-700">{g.member_count}</td>
+                    <td className="px-4 py-3 font-mono text-xs text-slate-500 max-w-xs truncate" title={g.ou}>{g.ou}</td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        {q.data && (
+          <Pagination
+            page={q.data.page}
+            totalPages={q.data.total_pages}
+            total={q.data.total}
+            pageSize={pageSize}
+            onPageChange={setPage}
+            onPageSizeChange={(n) => {
+              setPageSize(n);
+              setPage(1);
+            }}
+          />
+        )}
       </div>
 
       {/* Create Group Modal */}

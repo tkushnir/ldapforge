@@ -18,7 +18,8 @@
     "noData": "Записи не найдены",
     "previous": "Назад",
     "next": "Вперёд",
-    "pageOf": "Страница {{page}} из {{total}}"
+    "pageOf": "Страница {{page}} из {{total}}",
+    "perPage": "На странице"
   },
   "nav": {
     "dashboard": "Обзор",
@@ -74,6 +75,10 @@
     "statusEnabled": "Активные",
     "statusDisabled": "Отключённые",
     "statusLocked": "Заблокированные",
+    "posixColumn": "POSIX (UID/GID)",
+    "posixAll": "POSIX: все",
+    "posixWith": "С POSIX",
+    "posixWithout": "Без POSIX",
     "username": "Логин",
     "displayName": "Отображаемое имя",
     "givenName": "Имя",

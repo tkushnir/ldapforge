@@ -18,7 +18,8 @@
     "noData": "No items found",
     "previous": "Previous",
     "next": "Next",
-    "pageOf": "Page {{page}} of {{total}}"
+    "pageOf": "Page {{page}} of {{total}}",
+    "perPage": "Per page"
   },
   "nav": {
     "dashboard": "Dashboard",
@@ -74,6 +75,10 @@
     "statusEnabled": "Enabled",
     "statusDisabled": "Disabled",
     "statusLocked": "Locked",
+    "posixColumn": "POSIX (UID/GID)",
+    "posixAll": "POSIX: All",
+    "posixWith": "With POSIX",
+    "posixWithout": "Without POSIX",
     "username": "Username",
     "displayName": "Display Name",
     "givenName": "First Name",

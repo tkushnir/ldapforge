@@ -2,23 +2,31 @@ import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { Search, UserPlus, Shield, Lock, ChevronLeft, ChevronRight } from 'lucide-react';
-import { api, hasCap } from '../api/client';
+import { Search, UserPlus, Shield, Lock } from 'lucide-react';
+import { api, fieldAllowed, hasCap } from '../api/client';
 import { useAuth } from '../auth/AuthContext';
+import { Pagination } from '../components/Pagination';
 
 export function UsersPage() {
   const { t } = useTranslation();
   const { me } = useAuth();
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState('');
+  const [posix, setPosix] = useState('');
   const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
+
+  const showPOSIX =
+    Boolean(me?.capabilities.posix_enabled) &&
+    (fieldAllowed(me?.policy.visible_fields, 'posix') || fieldAllowed(me?.policy.visible_fields, 'uidNumber'));
 
   const q = useQuery({
-    queryKey: ['users', { search, status, page }],
-    queryFn: () => api.listUsers({ search, status, page, page_size: 25 }),
+    queryKey: ['users', { search, status, posix: showPOSIX ? posix : '', page, pageSize }],
+    queryFn: () => api.listUsers({ search, status, posix: showPOSIX ? posix : undefined, page, page_size: pageSize }),
   });
 
   if (!me) return null;
+  const colSpan = showPOSIX ? 6 : 5;
 
   return (
     <div className="space-y-4">
@@ -63,6 +71,20 @@ export function UsersPage() {
           <option value="disabled">{t('users.statusDisabled')}</option>
           <option value="locked">{t('users.statusLocked')}</option>
         </select>
+        {showPOSIX && (
+          <select
+            value={posix}
+            onChange={(e) => {
+              setPosix(e.target.value);
+              setPage(1);
+            }}
+            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 focus:border-indigo-500 focus:outline-none"
+          >
+            <option value="">{t('users.posixAll')}</option>
+            <option value="with">{t('users.posixWith')}</option>
+            <option value="without">{t('users.posixWithout')}</option>
+          </select>
+        )}
       </div>
 
       {/* Table */}
@@ -75,19 +97,26 @@ export function UsersPage() {
                 <th className="px-4 py-3">{t('users.displayName')}</th>
                 <th className="px-4 py-3">{t('users.mail')}</th>
                 <th className="px-4 py-3">{t('users.ou')}</th>
+                {showPOSIX && <th className="px-4 py-3">{t('users.posixColumn')}</th>}
                 <th className="px-4 py-3">{t('users.status')}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {q.isLoading ? (
                 <tr>
-                  <td colSpan={5} className="px-4 py-8 text-center text-slate-500">
+                  <td colSpan={colSpan} className="px-4 py-8 text-center text-slate-500">
                     {t('app.loading')}
+                  </td>
+                </tr>
+              ) : q.isError ? (
+                <tr>
+                  <td colSpan={colSpan} className="px-4 py-8 text-center text-rose-700 [overflow-wrap:anywhere]">
+                    {q.error instanceof Error ? q.error.message : String(q.error)}
                   </td>
                 </tr>
               ) : (q.data?.items.length ?? 0) === 0 ? (
                 <tr>
-                  <td colSpan={5} className="px-4 py-8 text-center text-slate-500">
+                  <td colSpan={colSpan} className="px-4 py-8 text-center text-slate-500">
                     {t('app.noData')}
                   </td>
                 </tr>
@@ -104,6 +133,17 @@ export function UsersPage() {
                     <td className="px-4 py-3 font-mono text-xs text-slate-500 max-w-xs truncate" title={u.ou}>
                       {u.ou}
                     </td>
+                    {showPOSIX && (
+                      <td className="px-4 py-3 font-mono text-xs whitespace-nowrap">
+                        {u.posix ? (
+                          <span className="inline-flex items-center rounded bg-emerald-50 px-2 py-0.5 text-emerald-800 border border-emerald-200">
+                            {u.posix.uid_number ?? '—'} / {u.posix.gid_number ?? '—'}
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
+                    )}
                     <td className="px-4 py-3">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span
@@ -137,30 +177,18 @@ export function UsersPage() {
         </div>
 
         {/* Pagination */}
-        {q.data && q.data.total_pages > 1 && (
-          <div className="flex items-center justify-between border-t border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600">
-            <span>{t('app.pageOf', { page: q.data.page, total: q.data.total_pages })} ({q.data.total})</span>
-            <div className="flex gap-2">
-              <button
-                type="button"
-                disabled={page <= 1}
-                onClick={() => setPage((p) => p - 1)}
-                className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2.5 py-1 hover:bg-slate-100 disabled:opacity-40"
-              >
-                <ChevronLeft className="h-3.5 w-3.5" />
-                {t('app.previous')}
-              </button>
-              <button
-                type="button"
-                disabled={page >= q.data.total_pages}
-                onClick={() => setPage((p) => p + 1)}
-                className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2.5 py-1 hover:bg-slate-100 disabled:opacity-40"
-              >
-                {t('app.next')}
-                <ChevronRight className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          </div>
+        {q.data && (
+          <Pagination
+            page={q.data.page}
+            totalPages={q.data.total_pages}
+            total={q.data.total}
+            pageSize={pageSize}
+            onPageChange={setPage}
+            onPageSizeChange={(n) => {
+              setPageSize(n);
+              setPage(1);
+            }}
+          />
         )}
       </div>
     </div>

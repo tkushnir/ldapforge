@@ -75,6 +75,7 @@ export interface POSIXUser {
   home_directory?: string;
   login_shell?: string;
   gecos?: string;
+  nis_domain?: string;
 }
 
 export interface GroupRef {
@@ -128,6 +129,7 @@ export interface Group {
   description: string;
   ou: string;
   gid_number?: number | null;
+  nis_domain?: string;
   object_sid?: string;
   protected: boolean;
   member_count: number;
@@ -247,11 +249,12 @@ export const api = {
   logout: () => apiFetch<{ status: string }>('/api/v1/auth/logout', { method: 'POST' }),
   me: () => apiFetch<MeResponse>('/api/v1/me'),
 
-  listUsers: (params: { search?: string; ou?: string; status?: string; page?: number; page_size?: number }) => {
+  listUsers: (params: { search?: string; ou?: string; status?: string; posix?: string; page?: number; page_size?: number }) => {
     const sp = new URLSearchParams();
     if (params.search) sp.set('search', params.search);
     if (params.ou) sp.set('ou', params.ou);
     if (params.status) sp.set('status', params.status);
+    if (params.posix) sp.set('posix', params.posix);
     if (params.page) sp.set('page', String(params.page));
     if (params.page_size) sp.set('page_size', String(params.page_size));
     return apiFetch<PageResult<User>>(`/api/v1/users?${sp.toString()}`);

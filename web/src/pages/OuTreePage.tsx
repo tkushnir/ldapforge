@@ -6,6 +6,7 @@ import { Folder, FolderOpen, FolderPlus, Pencil, Trash2, Shield, ChevronRight, C
 import { api, APIError, hasCap, OUNode } from '../api/client';
 import { useAuth } from '../auth/AuthContext';
 import { DnText } from '../components/DnText';
+import { Pagination } from '../components/Pagination';
 
 export function OuTreePage() {
   const { t } = useTranslation();
@@ -15,6 +16,10 @@ export function OuTreePage() {
   const [selected, setSelected] = useState<OUNode | null>(null);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [tab, setTab] = useState<'users' | 'groups'>('users');
+  const [usersPage, setUsersPage] = useState(1);
+  const [usersPageSize, setUsersPageSize] = useState(25);
+  const [groupsPage, setGroupsPage] = useState(1);
+  const [groupsPageSize, setGroupsPageSize] = useState(25);
   const [createName, setCreateName] = useState('');
   const [createDesc, setCreateDesc] = useState('');
   const [renameVal, setRenameVal] = useState('');
@@ -27,13 +32,13 @@ export function OuTreePage() {
   const canReadGroups = hasCap(me?.policy, 'groups', 'read') || hasCap(me?.policy, 'users', 'manage_groups');
 
   const usersQ = useQuery({
-    queryKey: ['users', 'byOU', activeDN],
-    queryFn: () => api.listUsers({ ou: activeDN, page_size: 100 }),
+    queryKey: ['users', 'byOU', activeDN, usersPage, usersPageSize],
+    queryFn: () => api.listUsers({ ou: activeDN, page: usersPage, page_size: usersPageSize }),
     enabled: Boolean(activeDN) && canReadUsers,
   });
   const groupsQ = useQuery({
-    queryKey: ['groups', 'byOU', activeDN],
-    queryFn: () => api.listGroups({ ou: activeDN, page_size: 100 }),
+    queryKey: ['groups', 'byOU', activeDN, groupsPage, groupsPageSize],
+    queryFn: () => api.listGroups({ ou: activeDN, page: groupsPage, page_size: groupsPageSize }),
     enabled: Boolean(activeDN) && canReadGroups,
   });
 
@@ -70,6 +75,8 @@ export function OuTreePage() {
       await api.renameOU(selected.id, renameVal);
       await qc.invalidateQueries({ queryKey: ['ouTree'] });
       setSelected(null);
+      setUsersPage(1);
+      setGroupsPage(1);
       setMode('idle');
     } catch (e) {
       setError(e instanceof APIError ? e.message : String(e));
@@ -83,6 +90,8 @@ export function OuTreePage() {
       await api.deleteOU(selected.id);
       await qc.invalidateQueries({ queryKey: ['ouTree'] });
       setSelected(null);
+      setUsersPage(1);
+      setGroupsPage(1);
     } catch (e) {
       setError(e instanceof APIError ? e.message : String(e));
     }
@@ -102,6 +111,8 @@ export function OuTreePage() {
           style={{ paddingLeft: `${depth * 16 + 8}px` }}
           onClick={() => {
             setSelected(node);
+            setUsersPage(1);
+            setGroupsPage(1);
             setMode('idle');
             setError(null);
           }}
@@ -268,50 +279,82 @@ export function OuTreePage() {
             </div>
 
             {activeTab === 'users' ? (
-              <div className="divide-y divide-slate-100 text-sm">
-                {usersQ.isLoading ? (
-                  <p className="py-4 text-slate-400">{t('app.loading')}</p>
-                ) : usersQ.isError ? (
-                  <p className="py-4 text-rose-700 [overflow-wrap:anywhere]">
-                    {usersQ.error instanceof Error ? usersQ.error.message : String(usersQ.error)}
-                  </p>
-                ) : (usersQ.data?.items ?? []).length === 0 ? (
-                  <p className="py-4 text-slate-400">{t('app.noData')}</p>
-                ) : (
-                  usersQ.data!.items.map((u) => (
-                    <div key={u.id} className="flex items-center justify-between py-2">
-                      <div>
-                        <Link to={`/users/${u.id}`} className="font-mono font-medium text-indigo-600 hover:underline">
-                          {u.username}
-                        </Link>
-                        <span className="ml-2 text-slate-600">{u.display_name}</span>
+              <div>
+                <div className="divide-y divide-slate-100 text-sm">
+                  {usersQ.isLoading ? (
+                    <p className="py-4 text-slate-400">{t('app.loading')}</p>
+                  ) : usersQ.isError ? (
+                    <p className="py-4 text-rose-700 [overflow-wrap:anywhere]">
+                      {usersQ.error instanceof Error ? usersQ.error.message : String(usersQ.error)}
+                    </p>
+                  ) : (usersQ.data?.items ?? []).length === 0 ? (
+                    <p className="py-4 text-slate-400">{t('app.noData')}</p>
+                  ) : (
+                    usersQ.data!.items.map((u) => (
+                      <div key={u.id} className="flex items-center justify-between py-2">
+                        <div>
+                          <Link to={`/users/${u.id}`} className="font-mono font-medium text-indigo-600 hover:underline">
+                            {u.username}
+                          </Link>
+                          <span className="ml-2 text-slate-600">{u.display_name}</span>
+                        </div>
+                        <span className={`text-xs ${u.enabled ? 'text-emerald-600' : 'text-slate-400'}`}>
+                          {u.enabled ? t('users.enabled') : t('users.disabled')}
+                        </span>
                       </div>
-                      <span className={`text-xs ${u.enabled ? 'text-emerald-600' : 'text-slate-400'}`}>
-                        {u.enabled ? t('users.enabled') : t('users.disabled')}
-                      </span>
-                    </div>
-                  ))
+                    ))
+                  )}
+                </div>
+                {usersQ.data && (
+                  <Pagination
+                    compact
+                    page={usersQ.data.page}
+                    totalPages={usersQ.data.total_pages}
+                    total={usersQ.data.total}
+                    pageSize={usersPageSize}
+                    onPageChange={setUsersPage}
+                    onPageSizeChange={(n) => {
+                      setUsersPageSize(n);
+                      setUsersPage(1);
+                    }}
+                  />
                 )}
               </div>
             ) : (
-              <div className="divide-y divide-slate-100 text-sm">
-                {groupsQ.isLoading ? (
-                  <p className="py-4 text-slate-400">{t('app.loading')}</p>
-                ) : groupsQ.isError ? (
-                  <p className="py-4 text-rose-700 [overflow-wrap:anywhere]">
-                    {groupsQ.error instanceof Error ? groupsQ.error.message : String(groupsQ.error)}
-                  </p>
-                ) : (groupsQ.data?.items ?? []).length === 0 ? (
-                  <p className="py-4 text-slate-400">{t('app.noData')}</p>
-                ) : (
-                  groupsQ.data!.items.map((g) => (
-                    <div key={g.id} className="flex items-center justify-between py-2">
-                      <Link to={`/groups/${g.id}`} className="font-medium text-indigo-600 hover:underline">
-                        {g.name}
-                      </Link>
-                      <span className="font-mono text-xs text-slate-500">{g.member_count} members</span>
-                    </div>
-                  ))
+              <div>
+                <div className="divide-y divide-slate-100 text-sm">
+                  {groupsQ.isLoading ? (
+                    <p className="py-4 text-slate-400">{t('app.loading')}</p>
+                  ) : groupsQ.isError ? (
+                    <p className="py-4 text-rose-700 [overflow-wrap:anywhere]">
+                      {groupsQ.error instanceof Error ? groupsQ.error.message : String(groupsQ.error)}
+                    </p>
+                  ) : (groupsQ.data?.items ?? []).length === 0 ? (
+                    <p className="py-4 text-slate-400">{t('app.noData')}</p>
+                  ) : (
+                    groupsQ.data!.items.map((g) => (
+                      <div key={g.id} className="flex items-center justify-between py-2">
+                        <Link to={`/groups/${g.id}`} className="font-medium text-indigo-600 hover:underline">
+                          {g.name}
+                        </Link>
+                        <span className="font-mono text-xs text-slate-500">{g.member_count} members</span>
+                      </div>
+                    ))
+                  )}
+                </div>
+                {groupsQ.data && (
+                  <Pagination
+                    compact
+                    page={groupsQ.data.page}
+                    totalPages={groupsQ.data.total_pages}
+                    total={groupsQ.data.total}
+                    pageSize={groupsPageSize}
+                    onPageChange={setGroupsPage}
+                    onPageSizeChange={(n) => {
+                      setGroupsPageSize(n);
+                      setGroupsPage(1);
+                    }}
+                  />
                 )}
               </div>
             )}

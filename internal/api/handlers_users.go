@@ -29,15 +29,20 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	}
 	page, _ := strconv.Atoi(q.Get("page"))
 	pageSize, _ := strconv.Atoi(q.Get("page_size"))
+	posixFilter := strings.ToLower(strings.TrimSpace(q.Get("posix")))
+	if posixFilter != "" && !actor.Policy.IsFieldVisible("posix") && !actor.Policy.IsFieldVisible("uidNumber") {
+		posixFilter = ""
+	}
 
-	// Fetch across baseOU (or BaseDN) and filter by RBAC OU scope before final pagination.
+	// Fetch all matching users across baseOU (or BaseDN) and filter by RBAC OU scope
+	// before final pagination so directories with >200 users are never truncated.
 	start := time.Now()
 	allRes, err := s.driver.ListUsers(r.Context(), directory.UserQuery{
-		Search:   q.Get("search"),
-		BaseOU:   baseOU,
-		Status:   q.Get("status"),
-		Page:     1,
-		PageSize: 200,
+		Search: q.Get("search"),
+		BaseOU: baseOU,
+		Status: q.Get("status"),
+		POSIX:  posixFilter,
+		All:    true,
 	})
 	s.metrics.ObserveLDAP(s.driver.Name(), "list_users", err, time.Since(start))
 	if err != nil {
@@ -50,7 +55,18 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 		if !actor.Policy.CanUser(config.ActionRead, u.DN) {
 			continue
 		}
-		visible = append(visible, maskUserFields(u, actor.Policy))
+		masked := maskUserFields(u, actor.Policy)
+		switch posixFilter {
+		case "with":
+			if masked.POSIX == nil {
+				continue
+			}
+		case "without":
+			if masked.POSIX != nil {
+				continue
+			}
+		}
+		visible = append(visible, masked)
 	}
 
 	writeJSON(w, http.StatusOK, directory.Paginate(visible, page, pageSize))

@@ -13,6 +13,22 @@ export function DashboardPage() {
     queryKey: ['users', 'summary'],
     queryFn: () => api.listUsers({ page: 1, page_size: 200 }),
   });
+  const needsExactStatusCounts = Boolean(usersQ.data && usersQ.data.total > usersQ.data.items.length);
+  const enabledUsersQ = useQuery({
+    queryKey: ['users', 'summary', 'enabled'],
+    queryFn: () => api.listUsers({ status: 'enabled', page: 1, page_size: 1 }),
+    enabled: needsExactStatusCounts,
+  });
+  const disabledUsersQ = useQuery({
+    queryKey: ['users', 'summary', 'disabled'],
+    queryFn: () => api.listUsers({ status: 'disabled', page: 1, page_size: 1 }),
+    enabled: needsExactStatusCounts,
+  });
+  const lockedUsersQ = useQuery({
+    queryKey: ['users', 'summary', 'locked'],
+    queryFn: () => api.listUsers({ status: 'locked', page: 1, page_size: 1 }),
+    enabled: needsExactStatusCounts,
+  });
   const groupsQ = useQuery({
     queryKey: ['groups', 'summary'],
     queryFn: () => api.listGroups({ page: 1, page_size: 1 }),
@@ -22,15 +38,27 @@ export function DashboardPage() {
   if (!me) return null;
 
   const items = usersQ.data?.items ?? [];
-  const enabledCount = items.filter((u) => u.enabled).length;
-  const disabledCount = items.filter((u) => !u.enabled).length;
-  const lockedCount = items.filter((u) => u.locked).length;
+  const enabledCount = needsExactStatusCounts
+    ? (enabledUsersQ.data?.total ?? '—')
+    : usersQ.isSuccess
+    ? items.filter((u) => u.enabled).length
+    : '—';
+  const disabledCount = needsExactStatusCounts
+    ? (disabledUsersQ.data?.total ?? '—')
+    : usersQ.isSuccess
+    ? items.filter((u) => !u.enabled).length
+    : '—';
+  const lockedCount = needsExactStatusCounts
+    ? (lockedUsersQ.data?.total ?? '—')
+    : usersQ.isSuccess
+    ? items.filter((u) => u.locked).length
+    : '—';
 
   const cards = [
     { label: t('dashboard.totalUsers'), value: usersQ.data?.total ?? '—', icon: Users, color: 'text-indigo-600 bg-indigo-50' },
-    { label: t('dashboard.enabledUsers'), value: usersQ.isSuccess ? enabledCount : '—', icon: UserCheck, color: 'text-emerald-600 bg-emerald-50' },
-    { label: t('dashboard.disabledUsers'), value: usersQ.isSuccess ? disabledCount : '—', icon: UserX, color: 'text-slate-600 bg-slate-100' },
-    { label: t('dashboard.lockedUsers'), value: usersQ.isSuccess ? lockedCount : '—', icon: Lock, color: 'text-rose-600 bg-rose-50' },
+    { label: t('dashboard.enabledUsers'), value: enabledCount, icon: UserCheck, color: 'text-emerald-600 bg-emerald-50' },
+    { label: t('dashboard.disabledUsers'), value: disabledCount, icon: UserX, color: 'text-slate-600 bg-slate-100' },
+    { label: t('dashboard.lockedUsers'), value: lockedCount, icon: Lock, color: 'text-rose-600 bg-rose-50' },
     ...(hasCap(me.policy, 'groups', 'read')
       ? [{ label: t('dashboard.totalGroups'), value: groupsQ.data?.total ?? '—', icon: UsersRound, color: 'text-violet-600 bg-violet-50' }]
       : []),

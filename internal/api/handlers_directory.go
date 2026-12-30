@@ -31,11 +31,10 @@ func (s *Server) handleListGroups(w http.ResponseWriter, r *http.Request) {
 
 	start := time.Now()
 	res, err := s.driver.ListGroups(r.Context(), directory.GroupQuery{
-		Search:   q.Get("search"),
-		BaseOU:   strings.TrimSpace(q.Get("ou")),
-		Kind:     strings.TrimSpace(q.Get("kind")),
-		Page:     1,
-		PageSize: 200,
+		Search: q.Get("search"),
+		BaseOU: strings.TrimSpace(q.Get("ou")),
+		Kind:   strings.TrimSpace(q.Get("kind")),
+		All:    true,
 	})
 	s.metrics.ObserveLDAP(s.driver.Name(), "list_groups", err, time.Since(start))
 	if err != nil {

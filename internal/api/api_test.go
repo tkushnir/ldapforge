@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -47,7 +49,29 @@ func (m *mockDriver) AuthenticateUser(_ context.Context, username, password stri
 func (m *mockDriver) ListUsers(_ context.Context, q directory.UserQuery) (*directory.PageResult[directory.User], error) {
 	out := make([]directory.User, 0, len(m.users))
 	for _, u := range m.users {
+		switch strings.ToLower(q.POSIX) {
+		case "with":
+			if u.POSIX == nil {
+				continue
+			}
+		case "without":
+			if u.POSIX != nil {
+				continue
+			}
+		}
 		out = append(out, u)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return strings.ToLower(out[i].Username) < strings.ToLower(out[j].Username)
+	})
+	if q.All {
+		return &directory.PageResult[directory.User]{
+			Items:      out,
+			Total:      len(out),
+			Page:       1,
+			PageSize:   len(out),
+			TotalPages: 1,
+		}, nil
 	}
 	return directory.Paginate(out, q.Page, q.PageSize), nil
 }
@@ -97,6 +121,18 @@ func (m *mockDriver) ListGroups(_ context.Context, q directory.GroupQuery) (*dir
 	out := make([]directory.Group, 0, len(m.groups))
 	for _, g := range m.groups {
 		out = append(out, g)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+	})
+	if q.All {
+		return &directory.PageResult[directory.Group]{
+			Items:      out,
+			Total:      len(out),
+			Page:       1,
+			PageSize:   len(out),
+			TotalPages: 1,
+		}, nil
 	}
 	return directory.Paginate(out, q.Page, q.PageSize), nil
 }
@@ -380,5 +416,95 @@ func TestAPIRBACGuardrailsAndAuditRedaction(t *testing.T) {
 	r.Body.Close()
 	if valid, _ := valRes["valid"].(bool); !valid {
 		t.Fatalf("expected valid=true, got %+v", valRes)
+	}
+}
+
+func TestAPIListPaginationBeyond200AndPOSIXFilter(t *testing.T) {
+	var auditBuf bytes.Buffer
+	ts, drv := newTestServer(t, &auditBuf)
+
+	// Populate 260 users (130 with POSIX, 130 without) and 260 groups.
+	drv.users = make(map[string]directory.User, 260)
+	drv.groups = make(map[string]directory.Group, 260)
+	for i := 1; i <= 260; i++ {
+		uname := fmt.Sprintf("user%03d", i)
+		udn := fmt.Sprintf("CN=%s,OU=Employees,DC=lab,DC=local", uname)
+		u := directory.User{
+			DN:          udn,
+			ID:          directory.EncodeDN(udn),
+			Username:    uname,
+			DisplayName: uname,
+			OU:          "OU=Employees,DC=lab,DC=local",
+			Enabled:     true,
+		}
+		if i%2 == 0 {
+			uid := int64(10000 + i)
+			gid := int64(10000)
+			u.POSIX = &directory.POSIXUser{UIDNumber: &uid, GIDNumber: &gid}
+		}
+		drv.users[udn] = u
+
+		gname := fmt.Sprintf("group%03d", i)
+		gdn := fmt.Sprintf("CN=%s,OU=Groups,DC=lab,DC=local", gname)
+		drv.groups[gdn] = directory.Group{
+			DN:   gdn,
+			ID:   directory.EncodeDN(gdn),
+			Name: gname,
+			Kind: "ad_group",
+			OU:   "OU=Groups,DC=lab,DC=local",
+		}
+	}
+
+	admCookies, admCSRF := loginAs(t, ts.URL, "admin", "goodpass")
+
+	// Users beyond 200 must be reachable via pagination.
+	r := doReq(t, http.MethodGet, ts.URL+"/api/v1/users?page=11&page_size=25", admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 listing users page 11, got %d", r.StatusCode)
+	}
+	var usersPage directory.PageResult[directory.User]
+	_ = json.NewDecoder(r.Body).Decode(&usersPage)
+	r.Body.Close()
+	if usersPage.Total != 260 || usersPage.TotalPages != 11 || len(usersPage.Items) != 10 {
+		t.Fatalf("unexpected users page 11: total=%d total_pages=%d items=%d", usersPage.Total, usersPage.TotalPages, len(usersPage.Items))
+	}
+
+	// Groups beyond 200 must be reachable via pagination.
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/groups?page=11&page_size=25", admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 listing groups page 11, got %d", r.StatusCode)
+	}
+	var groupsPage directory.PageResult[directory.Group]
+	_ = json.NewDecoder(r.Body).Decode(&groupsPage)
+	r.Body.Close()
+	if groupsPage.Total != 260 || groupsPage.TotalPages != 11 || len(groupsPage.Items) != 10 {
+		t.Fatalf("unexpected groups page 11: total=%d total_pages=%d items=%d", groupsPage.Total, groupsPage.TotalPages, len(groupsPage.Items))
+	}
+
+	// POSIX filter for admin (has posix visibility): 130 with, 130 without.
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/users?posix=with&page_size=25", admCookies, admCSRF, nil)
+	var withPosix directory.PageResult[directory.User]
+	_ = json.NewDecoder(r.Body).Decode(&withPosix)
+	r.Body.Close()
+	if withPosix.Total != 130 {
+		t.Fatalf("expected 130 users with POSIX, got %d", withPosix.Total)
+	}
+
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/users?posix=without&page_size=25", admCookies, admCSRF, nil)
+	var withoutPosix directory.PageResult[directory.User]
+	_ = json.NewDecoder(r.Body).Decode(&withoutPosix)
+	r.Body.Close()
+	if withoutPosix.Total != 130 {
+		t.Fatalf("expected 130 users without POSIX, got %d", withoutPosix.Total)
+	}
+
+	// Operator without posix visibility must not be able to leak posix status via ?posix=with.
+	opCookies, opCSRF := loginAs(t, ts.URL, "hrop", "goodpass")
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/users?posix=with&page_size=25", opCookies, opCSRF, nil)
+	var opRes directory.PageResult[directory.User]
+	_ = json.NewDecoder(r.Body).Decode(&opRes)
+	r.Body.Close()
+	if opRes.Total != 260 {
+		t.Fatalf("expected posix filter ignored when posix field is hidden, got total=%d", opRes.Total)
 	}
 }
