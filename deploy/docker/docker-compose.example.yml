@@ -48,7 +48,7 @@ services:
       - ./ca.crt:/etc/ldapforge/ca.crt:ro
       # - ./roles.yaml:/etc/ldapforge/roles.yaml:ro
     healthcheck:
-      test: ["CMD", "/usr/local/bin/ldapforge", "--version"]
+      test: ["CMD", "/usr/local/bin/ldapforge", "--healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3

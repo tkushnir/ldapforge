@@ -25,7 +25,7 @@ test-integration:
 	go test -tags=integration -v -timeout=5m ./internal/directory/sambaad/... ./internal/directory/openldap/...
 
 docker-build:
-	docker build --build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) --build-arg BUILD_DATE=$(DATE) -t timophey73/ldapforge:$(VERSION) .
+	docker build --build-arg PRG_VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) --build-arg BUILD_DATE=$(DATE) -t timophey73/ldapforge:$(VERSION) .
 
 helm-lint:
 	helm lint deploy/helm/ldapforge
