@@ -89,6 +89,7 @@ config:
     driver: "samba-ad" # samba-ad | openldap
     urls:
       - "ldaps://dc1.corp.local:636"
+    failoverMode: "priority" # priority | round_robin
     starttls: false
     allowInsecure: false
     insecureSkipVerify: false
@@ -110,6 +111,7 @@ config:
     defaultShell: "/bin/bash"
     homeDirTemplate: "/home/{{.Username}}"
     defaultGID: 0
+    nisDomain: ""
   guardrails:
     archiveOU: ""
     passwordMinLength: 14

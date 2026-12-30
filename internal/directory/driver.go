@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/go-ldap/ldap/v3"
 )
 
 var (
@@ -73,6 +75,7 @@ type POSIXUser struct {
 	HomeDirectory string `json:"home_directory,omitempty"`
 	LoginShell    string `json:"login_shell,omitempty"`
 	Gecos         string `json:"gecos,omitempty"`
+	NISDomain     string `json:"nis_domain,omitempty"`
 }
 
 type User struct {
@@ -111,6 +114,7 @@ type Group struct {
 	Description    string      `json:"description"`
 	OU             string      `json:"ou"`
 	GIDNumber      *int64      `json:"gid_number,omitempty"`
+	NISDomain      string      `json:"nis_domain,omitempty"`
 	ObjectSID      string      `json:"object_sid,omitempty"`
 	Protected      bool        `json:"protected"`
 	MemberCount    int         `json:"member_count"`
@@ -140,8 +144,10 @@ type UserQuery struct {
 	Search   string
 	BaseOU   string
 	Status   string // "", "enabled", "disabled", "locked"
+	POSIX    string // "", "with", "without"
 	Page     int
 	PageSize int
+	All      bool // when true, return all matching items without slicing
 }
 
 type GroupQuery struct {
@@ -150,6 +156,7 @@ type GroupQuery struct {
 	Kind     string // "", "ad_group", "groupOfNames", "posixGroup"
 	Page     int
 	PageSize int
+	All      bool // when true, return all matching items without slicing
 }
 
 type CreateUserInput struct {
@@ -345,5 +352,34 @@ func Paginate[T any](all []T, page, pageSize int) *PageResult[T] {
 		Page:       page,
 		PageSize:   pageSize,
 		TotalPages: totalPages,
+	}
+}
+
+// ExtractLDAPDiagnostic returns a cleaned diagnostic message from an *ldap.Error, if available.
+func ExtractLDAPDiagnostic(err error) string {
+	var lerr *ldap.Error
+	if !errors.As(err, &lerr) || lerr.Err == nil {
+		return ""
+	}
+	msg := strings.TrimSpace(strings.TrimRight(lerr.Err.Error(), "\x00\r\n "))
+	msg = strings.Join(strings.Fields(msg), " ")
+	if msg == "" || strings.EqualFold(msg, ldap.LDAPResultCodeMap[lerr.ResultCode]) {
+		return ""
+	}
+	return msg
+}
+
+// FormatAlreadyExistsError wraps ErrAlreadyExists with target DN and clean LDAP server diagnostic context.
+func FormatAlreadyExistsError(dn string, origErr error) error {
+	detail := ExtractLDAPDiagnostic(origErr)
+	switch {
+	case dn != "" && detail != "":
+		return fmt.Errorf("%w: %s (%s)", ErrAlreadyExists, dn, detail)
+	case detail != "":
+		return fmt.Errorf("%w: %s", ErrAlreadyExists, detail)
+	case dn != "":
+		return fmt.Errorf("%w: %s", ErrAlreadyExists, dn)
+	default:
+		return ErrAlreadyExists
 	}
 }

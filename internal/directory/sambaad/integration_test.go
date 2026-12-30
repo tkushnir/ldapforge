@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -53,6 +54,7 @@ func loadSambaDriver(t *testing.T, url string, allowInsecure bool) directory.Dir
 			DefaultGID:      10000,
 			DefaultShell:    "/bin/bash",
 			HomeDirTemplate: "/home/{{.Username}}",
+			NISDomain:       "lab",
 		},
 		Guardrails: config.GuardrailsConfig{
 			ArchiveOU: "OU=Disabled,DC=lab,DC=local",
@@ -131,6 +133,9 @@ func TestSambaADLiveIntegration(t *testing.T) {
 	if !created.Enabled || created.POSIX == nil || created.POSIX.UIDNumber == nil {
 		t.Fatalf("expected enabled user with auto-allocated POSIX UID, got %+v", created)
 	}
+	if created.POSIX.NISDomain != "lab" {
+		t.Fatalf("expected msSFU30NisDomain=lab on created user, got %q", created.POSIX.NISDomain)
+	}
 
 	// Verify the created user can actually authenticate with the unicodePwd we just set!
 	if _, err := drv.AuthenticateUser(ctx, "inttestuser", "Str0ng!IntTestPass"); err != nil {
@@ -172,17 +177,53 @@ func TestSambaADLiveIntegration(t *testing.T) {
 		t.Fatalf("UnlockUser failed: %v", err)
 	}
 
-	// Group CRUD + membership
+	// Group CRUD + membership + msSFU30NisDomain + RFC2307 gidNumber scoping + sAMAccountName conflict diagnostics
+	// 1) User with gidNumber=25555 must NOT falsely collide with group gidNumber=25555.
+	userOnlyGID := int64(25555)
+	if _, err := drv.UpdateUser(ctx, created.DN, directory.UpdateUserInput{
+		POSIX: &directory.POSIXUser{GIDNumber: &userOnlyGID},
+	}); err != nil {
+		t.Fatalf("UpdateUser(gidNumber=%d) failed: %v", userOnlyGID, err)
+	}
+	unique, err := drv.CheckPOSIXIDUnique(ctx, directory.POSIXIDGID, userOnlyGID, "")
+	if err != nil || !unique {
+		t.Fatalf("expected gidNumber %d used only by a user to be available for groups (unique=%v, err=%v)", userOnlyGID, unique, err)
+	}
+
 	grp, err := drv.CreateGroup(ctx, directory.CreateGroupInput{
-		Name:              "IntTestGroup",
-		Description:       "Temporary group",
-		TargetOU:          "OU=Groups,DC=lab,DC=local",
-		AutoAllocatePOSIX: true,
+		Name:        "IntTestGroup",
+		Description: "Temporary group",
+		TargetOU:    "OU=Groups,DC=lab,DC=local",
+		GIDNumber:   &userOnlyGID,
 	})
 	if err != nil {
-		t.Fatalf("CreateGroup failed: %v", err)
+		t.Fatalf("CreateGroup with user-shared gidNumber=%d failed: %v", userOnlyGID, err)
 	}
 	defer func() { _ = drv.DeleteGroup(ctx, grp.DN) }()
+	if grp.NISDomain != "lab" {
+		t.Fatalf("expected msSFU30NisDomain=lab on created group, got %q", grp.NISDomain)
+	}
+
+	// A second group with the same gidNumber MUST be rejected with ErrDuplicatePOSIXID.
+	if _, err := drv.CreateGroup(ctx, directory.CreateGroupInput{
+		Name:      "IntTestGroupDupGID",
+		TargetOU:  "OU=Groups,DC=lab,DC=local",
+		GIDNumber: &userOnlyGID,
+	}); !errors.Is(err, directory.ErrDuplicatePOSIXID) {
+		t.Fatalf("expected ErrDuplicatePOSIXID for second group with gidNumber=%d, got %v", userOnlyGID, err)
+	}
+
+	// 2) Creating a group whose sAMAccountName collides with an existing user must explain the conflict.
+	_, err = drv.CreateGroup(ctx, directory.CreateGroupInput{
+		Name:     "inttestuser",
+		TargetOU: "OU=Groups,DC=lab,DC=local",
+	})
+	if !errors.Is(err, directory.ErrAlreadyExists) {
+		t.Fatalf("expected ErrAlreadyExists on sAMAccountName collision with user, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "sAMAccountName") || !strings.Contains(err.Error(), "user") {
+		t.Fatalf("expected sAMAccountName user conflict details, got %q", err.Error())
+	}
 
 	if err := drv.AddGroupMember(ctx, grp.DN, created.DN); err != nil {
 		t.Fatalf("AddGroupMember failed: %v", err)

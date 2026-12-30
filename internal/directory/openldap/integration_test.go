@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -135,6 +136,47 @@ func TestOpenLDAPLiveIntegration(t *testing.T) {
 		POSIX:    &directory.POSIXUser{UIDNumber: &dup},
 	}); !errors.Is(err, directory.ErrDuplicatePOSIXID) {
 		t.Fatalf("expected ErrDuplicatePOSIXID, got %v", err)
+	}
+
+	// Verify user-only gidNumber does NOT falsely collide with posixGroup creation
+	userOnlyGID := int64(25556)
+	if _, err := drv.UpdateUser(ctx, u.DN, directory.UpdateUserInput{
+		POSIX: &directory.POSIXUser{GIDNumber: &userOnlyGID},
+	}); err != nil {
+		t.Fatalf("UpdateUser(gidNumber=%d) failed: %v", userOnlyGID, err)
+	}
+	unique, err := drv.CheckPOSIXIDUnique(ctx, directory.POSIXIDGID, userOnlyGID, "")
+	if err != nil || !unique {
+		t.Fatalf("expected gidNumber %d used only by user to be unique for groups (unique=%v, err=%v)", userOnlyGID, unique, err)
+	}
+	sharedG, err := drv.CreateGroup(ctx, directory.CreateGroupInput{
+		Name:      "int-shared-gid",
+		Kind:      openldap.GroupKindPosixGroup,
+		TargetOU:  "ou=groups,dc=lab,dc=local",
+		GIDNumber: &userOnlyGID,
+	})
+	if err != nil {
+		t.Fatalf("CreateGroup(posixGroup) with user-shared gidNumber=%d failed: %v", userOnlyGID, err)
+	}
+	// Second posixGroup with same gidNumber must fail with ErrDuplicatePOSIXID
+	if _, err := drv.CreateGroup(ctx, directory.CreateGroupInput{
+		Name:      "int-shared-gid-2",
+		Kind:      openldap.GroupKindPosixGroup,
+		TargetOU:  "ou=groups,dc=lab,dc=local",
+		GIDNumber: &userOnlyGID,
+	}); !errors.Is(err, directory.ErrDuplicatePOSIXID) {
+		t.Fatalf("expected ErrDuplicatePOSIXID for duplicate group gidNumber, got %v", err)
+	}
+	// Duplicate group DN must wrap ErrAlreadyExists with target DN diagnostic
+	if _, err := drv.CreateGroup(ctx, directory.CreateGroupInput{
+		Name:     "int-shared-gid",
+		Kind:     openldap.GroupKindGroupOfNames,
+		TargetOU: "ou=groups,dc=lab,dc=local",
+	}); !errors.Is(err, directory.ErrAlreadyExists) || !strings.Contains(err.Error(), "int-shared-gid") {
+		t.Fatalf("expected ErrAlreadyExists with DN detail, got %v", err)
+	}
+	if err := drv.DeleteGroup(ctx, sharedG.DN); err != nil {
+		t.Fatalf("DeleteGroup(int-shared-gid) failed: %v", err)
 	}
 
 	// Both groupOfNames AND posixGroup CRUD + membership

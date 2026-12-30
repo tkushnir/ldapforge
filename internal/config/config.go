@@ -18,6 +18,9 @@ const (
 	DriverSambaAD  = "samba-ad"
 	DriverOpenLDAP = "openldap"
 
+	FailoverModePriority   = "priority"
+	FailoverModeRoundRobin = "round_robin"
+
 	POSIXModeDisabled = "disabled"
 	POSIXModeRFC2307  = "rfc2307"
 )
@@ -59,6 +62,7 @@ type LogConfig struct {
 type LDAPConfig struct {
 	Driver             string        `yaml:"driver"`
 	URLs               []string      `yaml:"urls"`
+	FailoverMode       string        `yaml:"failover_mode"`
 	StartTLS           bool          `yaml:"starttls"`
 	AllowInsecure      bool          `yaml:"allow_insecure"`
 	InsecureSkipVerify bool          `yaml:"insecure_skip_verify"`
@@ -88,6 +92,7 @@ type POSIXConfig struct {
 	DefaultShell    string `yaml:"default_shell"`
 	HomeDirTemplate string `yaml:"home_dir_template"`
 	DefaultGID      int64  `yaml:"default_gid"`
+	NISDomain       string `yaml:"nis_domain"`
 }
 
 type GuardrailsConfig struct {
@@ -229,6 +234,7 @@ func defaults() *Config {
 		},
 		LDAP: LDAPConfig{
 			Driver:             DriverSambaAD,
+			FailoverMode:       FailoverModePriority,
 			Timeout:            10 * time.Second,
 			PageSize:           500,
 			OpenLDAPGroupClass: "groupOfNames",
@@ -287,6 +293,7 @@ func applyEnvOverrides(cfg *Config) error {
 
 	setStr(&cfg.LDAP.Driver, "LDAP_DRIVER")
 	setCSV(&cfg.LDAP.URLs, "LDAP_URLS")
+	setStr(&cfg.LDAP.FailoverMode, "LDAP_FAILOVER_MODE")
 	if err = setBool(&cfg.LDAP.StartTLS, "LDAP_STARTTLS"); err != nil {
 		return err
 	}
@@ -340,6 +347,7 @@ func applyEnvOverrides(cfg *Config) error {
 	}
 	setStr(&cfg.POSIX.DefaultShell, "POSIX_DEFAULT_SHELL")
 	setStr(&cfg.POSIX.HomeDirTemplate, "POSIX_HOME_DIR_TEMPLATE")
+	setStr(&cfg.POSIX.NISDomain, "POSIX_NIS_DOMAIN")
 
 	setCSV(&cfg.Guardrails.ProtectedObjects, "PROTECTED_OBJECTS")
 	setStr(&cfg.Guardrails.ArchiveOU, "ARCHIVE_OU")
@@ -410,7 +418,17 @@ func (c *Config) Validate() error {
 		errs = append(errs, fmt.Sprintf("ldap.driver must be %q or %q, got %q", DriverSambaAD, DriverOpenLDAP, c.LDAP.Driver))
 	}
 
-	// LDAP URLs and TLS enforcement
+	// LDAP URLs, failover mode, and TLS enforcement
+	if strings.TrimSpace(c.LDAP.FailoverMode) == "" {
+		c.LDAP.FailoverMode = FailoverModePriority
+	}
+	switch strings.ToLower(strings.TrimSpace(c.LDAP.FailoverMode)) {
+	case FailoverModePriority, FailoverModeRoundRobin:
+		c.LDAP.FailoverMode = strings.ToLower(strings.TrimSpace(c.LDAP.FailoverMode))
+	default:
+		errs = append(errs, fmt.Sprintf("ldap.failover_mode must be %q or %q, got %q", FailoverModePriority, FailoverModeRoundRobin, c.LDAP.FailoverMode))
+	}
+
 	if len(c.LDAP.URLs) == 0 {
 		errs = append(errs, "ldap.urls (LDAP_URLS) must contain at least one directory URL")
 	}
@@ -464,6 +482,7 @@ func (c *Config) Validate() error {
 	}
 
 	// POSIX
+	c.POSIX.NISDomain = strings.TrimSpace(c.POSIX.NISDomain)
 	switch c.POSIX.Mode {
 	case POSIXModeDisabled, POSIXModeRFC2307:
 	default:

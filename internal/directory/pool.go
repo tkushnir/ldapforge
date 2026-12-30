@@ -40,6 +40,7 @@ type ConnManager struct {
 	cfg     config.LDAPConfig
 	rootCAs *x509.CertPool
 	rr      atomic.Uint64
+	dialFn  func(ctx context.Context, rawURL string) (*Conn, error)
 }
 
 // NewConnManager initializes TLS trust roots and connection settings.
@@ -60,17 +61,54 @@ func NewConnManager(cfg config.LDAPConfig) (*ConnManager, error) {
 }
 
 // Dial opens an unauthenticated LDAP connection with failover across configured URLs.
+// By default (failover_mode="priority"), URLs are tried in configured order so requests
+// consistently target the primary healthy controller (preserving read-your-own-writes
+// across multi-master clusters). When failover_mode="round_robin", start index rotates.
 func (m *ConnManager) Dial(ctx context.Context) (*Conn, error) {
 	urls := m.cfg.URLs
 	if len(urls) == 0 {
 		return nil, errors.New("no LDAP URLs configured")
 	}
-	startIdx := int(m.rr.Add(1)-1) % len(urls)
+	startIdx := 0
+	if strings.EqualFold(strings.TrimSpace(m.cfg.FailoverMode), config.FailoverModeRoundRobin) {
+		startIdx = int((m.rr.Add(1) - 1) % uint64(len(urls)))
+	}
+	dial := m.dialOne
+	if m.dialFn != nil {
+		dial = m.dialFn
+	}
 	var errs []string
 
 	for i := range urls {
 		rawURL := urls[(startIdx+i)%len(urls)]
-		conn, err := m.dialOne(ctx, rawURL)
+		conn, err := dial(ctx, rawURL)
+		if err == nil {
+			return conn, nil
+		}
+		errs = append(errs, fmt.Sprintf("%s: %v", rawURL, err))
+	}
+	return nil, fmt.Errorf("all LDAP endpoints failed: %s", strings.Join(errs, "; "))
+}
+
+func (m *ConnManager) dialPreferred(ctx context.Context, preferredURL string) (*Conn, error) {
+	if preferredURL == "" {
+		return m.Dial(ctx)
+	}
+	dial := m.dialOne
+	if m.dialFn != nil {
+		dial = m.dialFn
+	}
+	var errs []string
+	conn, err := dial(ctx, preferredURL)
+	if err == nil {
+		return conn, nil
+	}
+	errs = append(errs, fmt.Sprintf("%s: %v", preferredURL, err))
+	for _, rawURL := range m.cfg.URLs {
+		if rawURL == preferredURL {
+			continue
+		}
+		conn, err := dial(ctx, rawURL)
 		if err == nil {
 			return conn, nil
 		}
@@ -111,10 +149,17 @@ func (m *ConnManager) DialServiceTLS(ctx context.Context) (*Conn, error) {
 
 // VerifyUserBind verifies user credentials via a dedicated short-lived bind.
 func (m *ConnManager) VerifyUserBind(ctx context.Context, userDN, password string) error {
+	return m.VerifyUserBindOnURL(ctx, "", userDN, password)
+}
+
+// VerifyUserBindOnURL verifies user credentials via a dedicated short-lived bind,
+// preferring preferredURL (if non-empty) so authentication hits the same controller
+// that resolved the user entry.
+func (m *ConnManager) VerifyUserBindOnURL(ctx context.Context, preferredURL, userDN, password string) error {
 	if password == "" {
 		return ErrInvalidCredentials
 	}
-	c, err := m.Dial(ctx)
+	c, err := m.dialPreferred(ctx, preferredURL)
 	if err != nil {
 		return err
 	}

@@ -8,14 +8,26 @@ import (
 	"github.com/go-ldap/ldap/v3"
 )
 
+// BuildPOSIXFilter combines an optional objectClass filter with a POSIX attribute assertion.
+// Scoping gidNumber checks to groups (and uidNumber checks to users) prevents RFC2307 users
+// carrying a primary gidNumber from falsely colliding with POSIX group gidNumber allocation.
+func BuildPOSIXFilter(objectFilter, attr, value string) string {
+	attrExpr := "(" + attr + "=" + value + ")"
+	objectFilter = strings.TrimSpace(objectFilter)
+	if objectFilter == "" {
+		return attrExpr
+	}
+	return "(&" + objectFilter + attrExpr + ")"
+}
+
 // CheckPOSIXIDUnique verifies whether uidNumber or gidNumber is unused across baseDN
-// (optionally excluding excludeDN when updating an existing entry).
-func CheckPOSIXIDUnique(cm *ConnManager, c *Conn, baseDN string, kind POSIXIDKind, id int64, excludeDN string) (bool, error) {
+// among entries matching objectFilter (optionally excluding excludeDN when updating an existing entry).
+func CheckPOSIXIDUnique(cm *ConnManager, c *Conn, baseDN, objectFilter string, kind POSIXIDKind, id int64, excludeDN string) (bool, error) {
 	attr := "uidNumber"
 	if kind == POSIXIDGID {
 		attr = "gidNumber"
 	}
-	filter := fmt.Sprintf("(%s=%d)", attr, id)
+	filter := BuildPOSIXFilter(objectFilter, attr, strconv.FormatInt(id, 10))
 	req := ldap.NewSearchRequest(
 		baseDN,
 		ldap.ScopeWholeSubtree,
@@ -39,8 +51,9 @@ func CheckPOSIXIDUnique(cm *ConnManager, c *Conn, baseDN string, kind POSIXIDKin
 	return true, nil
 }
 
-// AllocateNextPOSIXID finds the next free uidNumber or gidNumber within [minID, maxID].
-func AllocateNextPOSIXID(cm *ConnManager, c *Conn, baseDN string, kind POSIXIDKind, minID, maxID int64) (int64, error) {
+// AllocateNextPOSIXID finds the next free uidNumber or gidNumber within [minID, maxID]
+// among entries matching objectFilter.
+func AllocateNextPOSIXID(cm *ConnManager, c *Conn, baseDN, objectFilter string, kind POSIXIDKind, minID, maxID int64) (int64, error) {
 	attr := "uidNumber"
 	if kind == POSIXIDGID {
 		attr = "gidNumber"
@@ -50,7 +63,7 @@ func AllocateNextPOSIXID(cm *ConnManager, c *Conn, baseDN string, kind POSIXIDKi
 		ldap.ScopeWholeSubtree,
 		ldap.NeverDerefAliases,
 		0, 0, false,
-		fmt.Sprintf("(%s=*)", attr),
+		BuildPOSIXFilter(objectFilter, attr, "*"),
 		[]string{attr},
 		nil,
 	)

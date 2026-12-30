@@ -21,6 +21,7 @@ Use `ldapforge --validate-config` to verify configuration before deployment.
 | `LOG_FORMAT` | `json` | `json` or `text` |
 | `LDAP_DRIVER` | `samba-ad` | `samba-ad` or `openldap` |
 | `LDAP_URLS` | *(required)* | Comma-separated failover URLs (`ldaps://dc1:636,ldaps://dc2:636`) |
+| `LDAP_FAILOVER_MODE` | `priority` | Multi-DC selection strategy: `priority` (ordered failover, preserves read-your-own-writes) or `round_robin` |
 | `LDAP_STARTTLS` | `false` | Upgrade `ldap://` connections via StartTLS |
 | `LDAP_CA_CERT_FILE` | `""` | Path to custom PEM CA bundle |
 | `LDAP_CA_CERT_PEM` | `""` | Inline PEM CA bundle (useful for pure-ENV Docker) |
@@ -38,6 +39,7 @@ Use `ldapforge --validate-config` to verify configuration before deployment.
 | `POSIX_GID_MIN` / `POSIX_GID_MAX` | `10000` / `60000` | Allocation bounds for `gidNumber` |
 | `POSIX_DEFAULT_SHELL` | `/bin/bash` | Default `loginShell` |
 | `POSIX_HOME_DIR_TEMPLATE` | `/home/{{.Username}}` | Template for `unixHomeDirectory` / `homeDirectory` |
+| `POSIX_NIS_DOMAIN` | `""` | Optional Samba AD `msSFU30NisDomain` value written alongside RFC2307 POSIX attributes |
 | `PROTECTED_OBJECTS` | `""` | Extra comma-separated protected DNs, names, or SID suffixes (e.g. `-1105`) |
 | `ARCHIVE_OU` | `""` | Optional Archive OU to move soft-disabled users into |
 | `PASSWORD_MIN_LENGTH` | `14` | Minimum length offered by the UI password generator |

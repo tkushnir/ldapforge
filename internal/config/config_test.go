@@ -27,6 +27,9 @@ func TestLoadFromEnvSuccess(t *testing.T) {
 	if len(cfg.LDAP.URLs) != 2 {
 		t.Fatalf("expected 2 URLs, got %d", len(cfg.LDAP.URLs))
 	}
+	if cfg.LDAP.FailoverMode != FailoverModePriority {
+		t.Fatalf("expected default failover_mode %q, got %q", FailoverModePriority, cfg.LDAP.FailoverMode)
+	}
 	if cfg.LDAP.UPNDomain != "lab.local" {
 		t.Fatalf("expected derived UPN domain lab.local, got %q", cfg.LDAP.UPNDomain)
 	}
@@ -136,5 +139,35 @@ roles:
 	}
 	if len(rc2.Roles) != 1 || rc2.Roles[0].UIMode != UIModeOperator {
 		t.Fatalf("unexpected round-trip roles: %+v", rc2.Roles)
+	}
+}
+
+func TestFailoverModeAndNISDomainConfig(t *testing.T) {
+	t.Setenv("LDAP_DRIVER", "samba-ad")
+	t.Setenv("LDAP_URLS", "ldaps://dc1.lab.local:636,ldaps://dc2.lab.local:636")
+	t.Setenv("LDAP_FAILOVER_MODE", "round_robin")
+	t.Setenv("LDAP_BASE_DN", "DC=lab,DC=local")
+	t.Setenv("LDAP_BIND_DN", "CN=svc,CN=Users,DC=lab,DC=local")
+	t.Setenv("LDAP_BIND_PASSWORD", "SuperSecretBindPass!")
+	t.Setenv("POSIX_MODE", "rfc2307")
+	t.Setenv("POSIX_NIS_DOMAIN", "  lab  ")
+	t.Setenv("SESSION_SECRET", "0123456789abcdef0123456789abcdef")
+	t.Setenv("ROLE_ADMIN_GROUPS", "Admins")
+
+	cfg, err := Load("", "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.LDAP.FailoverMode != FailoverModeRoundRobin {
+		t.Fatalf("expected failover_mode %q, got %q", FailoverModeRoundRobin, cfg.LDAP.FailoverMode)
+	}
+	if cfg.POSIX.NISDomain != "lab" {
+		t.Fatalf("expected trimmed nis_domain %q, got %q", "lab", cfg.POSIX.NISDomain)
+	}
+
+	t.Setenv("LDAP_FAILOVER_MODE", "invalid_mode")
+	_, err = Load("", "")
+	if err == nil || !strings.Contains(err.Error(), "ldap.failover_mode") {
+		t.Fatalf("expected failover_mode validation error, got: %v", err)
 	}
 }

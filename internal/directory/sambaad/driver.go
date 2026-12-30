@@ -66,6 +66,92 @@ func (d *Driver) Ping(ctx context.Context) error {
 	return err
 }
 
+func posixObjectFilter(kind directory.POSIXIDKind) string {
+	if kind == directory.POSIXIDGID {
+		return "(objectClass=group)"
+	}
+	return "(&(objectClass=user)(!(objectClass=computer)))"
+}
+
+func describeADObjectKind(classes []string) string {
+	hasGroup := false
+	hasUser := false
+	hasOU := false
+	for _, oc := range classes {
+		switch strings.ToLower(oc) {
+		case "computer":
+			return "computer"
+		case "group":
+			hasGroup = true
+		case "user", "person":
+			hasUser = true
+		case "organizationalunit":
+			hasOU = true
+		}
+	}
+	switch {
+	case hasGroup:
+		return "group"
+	case hasUser:
+		return "user"
+	case hasOU:
+		return "OU"
+	default:
+		return "object"
+	}
+}
+
+func (d *Driver) alreadyExistsError(c *directory.Conn, targetDN, samName, cn string, origErr error) error {
+	var parts []string
+	if s := strings.TrimSpace(samName); s != "" {
+		parts = append(parts, "(sAMAccountName="+ldap.EscapeFilter(s)+")")
+	}
+	if s := strings.TrimSpace(cn); s != "" {
+		parts = append(parts, "(cn="+ldap.EscapeFilter(s)+")")
+	}
+	if len(parts) > 0 {
+		filter := parts[0]
+		if len(parts) > 1 {
+			filter = "(|" + strings.Join(parts, "") + ")"
+		}
+		req := ldap.NewSearchRequest(
+			d.cfg.LDAP.BaseDN,
+			ldap.ScopeWholeSubtree,
+			ldap.NeverDerefAliases,
+			10, 5, false,
+			filter,
+			[]string{"dn", "objectClass", "sAMAccountName", "cn"},
+			nil,
+		)
+		if res, err := c.Search(req); err == nil && len(res.Entries) > 0 {
+			for _, e := range res.Entries {
+				if strings.EqualFold(e.DN, targetDN) {
+					kind := describeADObjectKind(e.GetAttributeValues("objectClass"))
+					return fmt.Errorf("%w: %s already exists at %s", directory.ErrAlreadyExists, kind, e.DN)
+				}
+			}
+			if s := strings.TrimSpace(samName); s != "" {
+				for _, e := range res.Entries {
+					if strings.EqualFold(e.GetAttributeValue("sAMAccountName"), s) {
+						kind := describeADObjectKind(e.GetAttributeValues("objectClass"))
+						return fmt.Errorf("%w: sAMAccountName %q is already in use by %s (%s)", directory.ErrAlreadyExists, s, kind, e.DN)
+					}
+				}
+			}
+			if s := strings.TrimSpace(cn); s != "" {
+				targetParent := directory.ParentDN(targetDN)
+				for _, e := range res.Entries {
+					if strings.EqualFold(e.GetAttributeValue("cn"), s) && strings.EqualFold(directory.ParentDN(e.DN), targetParent) {
+						kind := describeADObjectKind(e.GetAttributeValues("objectClass"))
+						return fmt.Errorf("%w: CN %q is already in use by %s (%s)", directory.ErrAlreadyExists, s, kind, e.DN)
+					}
+				}
+			}
+		}
+	}
+	return directory.FormatAlreadyExistsError(targetDN, origErr)
+}
+
 func (d *Driver) AuthenticateUser(ctx context.Context, username, password string) (*directory.AuthIdentity, error) {
 	c, err := d.cm.DialService(ctx)
 	if err != nil {
@@ -99,7 +185,7 @@ func (d *Driver) AuthenticateUser(ctx context.Context, username, password string
 	}
 	entry := res.Entries[0]
 
-	if err := d.cm.VerifyUserBind(ctx, entry.DN, password); err != nil {
+	if err := d.cm.VerifyUserBindOnURL(ctx, c.URL, entry.DN, password); err != nil {
 		return nil, err
 	}
 
@@ -161,7 +247,7 @@ func (d *Driver) userAttrs() []string {
 		"lockoutTime", "pwdLastSet", "accountExpires", "objectSid", "memberOf",
 	}
 	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 {
-		attrs = append(attrs, "uidNumber", "gidNumber", "unixHomeDirectory", "loginShell", "gecos")
+		attrs = append(attrs, "uidNumber", "gidNumber", "unixHomeDirectory", "loginShell", "gecos", "msSFU30NisDomain")
 	}
 	return attrs
 }
@@ -220,6 +306,16 @@ func (d *Driver) ListUsers(ctx context.Context, q directory.UserQuery) (*directo
 				continue
 			}
 		}
+		switch strings.ToLower(q.POSIX) {
+		case "with":
+			if u.POSIX == nil {
+				continue
+			}
+		case "without":
+			if u.POSIX != nil {
+				continue
+			}
+		}
 		users = append(users, u)
 	}
 
@@ -227,6 +323,15 @@ func (d *Driver) ListUsers(ctx context.Context, q directory.UserQuery) (*directo
 		return strings.ToLower(users[i].Username) < strings.ToLower(users[j].Username)
 	})
 
+	if q.All {
+		return &directory.PageResult[directory.User]{
+			Items:      users,
+			Total:      len(users),
+			Page:       1,
+			PageSize:   len(users),
+			TotalPages: 1,
+		}, nil
+	}
 	return directory.Paginate(users, q.Page, q.PageSize), nil
 }
 
@@ -236,7 +341,10 @@ func (d *Driver) GetUser(ctx context.Context, dn string) (*directory.User, error
 		return nil, err
 	}
 	defer c.Close()
+	return d.getUserOnConn(c, dn)
+}
 
+func (d *Driver) getUserOnConn(c *directory.Conn, dn string) (*directory.User, error) {
 	req := ldap.NewSearchRequest(
 		dn,
 		ldap.ScopeBaseObject,
@@ -301,14 +409,14 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 			gecos = strings.TrimSpace(in.POSIX.Gecos)
 		}
 		if posixUID == nil && (in.AutoAllocatePOSIX || d.cfg.POSIX.AutoAllocate) {
-			next, err := directory.AllocateNextPOSIXID(d.cm, c, d.cfg.LDAP.BaseDN, directory.POSIXIDUID, d.cfg.POSIX.UIDMin, d.cfg.POSIX.UIDMax)
+			next, err := directory.AllocateNextPOSIXID(d.cm, c, d.cfg.LDAP.BaseDN, posixObjectFilter(directory.POSIXIDUID), directory.POSIXIDUID, d.cfg.POSIX.UIDMin, d.cfg.POSIX.UIDMax)
 			if err != nil {
 				return nil, err
 			}
 			posixUID = &next
 		}
 		if posixUID != nil {
-			ok, err := directory.CheckPOSIXIDUnique(d.cm, c, d.cfg.LDAP.BaseDN, directory.POSIXIDUID, *posixUID, "")
+			ok, err := directory.CheckPOSIXIDUnique(d.cm, c, d.cfg.LDAP.BaseDN, posixObjectFilter(directory.POSIXIDUID), directory.POSIXIDUID, *posixUID, "")
 			if err != nil {
 				return nil, err
 			}
@@ -372,10 +480,14 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 	addOpt("unixHomeDirectory", homeDir)
 	addOpt("loginShell", loginShell)
 	addOpt("gecos", gecos)
+	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 && d.cfg.POSIX.NISDomain != "" &&
+		(posixUID != nil || posixGID != nil || homeDir != "" || loginShell != "" || gecos != "") {
+		addReq.Attribute("msSFU30NisDomain", []string{d.cfg.POSIX.NISDomain})
+	}
 
 	if err := c.Add(addReq); err != nil {
 		if ldap.IsErrorWithCode(err, ldap.LDAPResultEntryAlreadyExists) {
-			return nil, directory.ErrAlreadyExists
+			return nil, d.alreadyExistsError(c, dn, username, cn, err)
 		}
 		return nil, fmt.Errorf("create AD user: %w", err)
 	}
@@ -427,7 +539,7 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 		}
 	}
 
-	return d.GetUser(ctx, dn)
+	return d.getUserOnConn(c, dn)
 }
 
 func (d *Driver) UpdateUser(ctx context.Context, dn string, in directory.UpdateUserInput) (*directory.User, error) {
@@ -463,8 +575,9 @@ func (d *Driver) UpdateUser(ctx context.Context, dn string, in directory.UpdateU
 	apply("description", in.Description)
 
 	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 && in.POSIX != nil {
+		posixChanged := false
 		if in.POSIX.UIDNumber != nil {
-			ok, err := directory.CheckPOSIXIDUnique(d.cm, c, d.cfg.LDAP.BaseDN, directory.POSIXIDUID, *in.POSIX.UIDNumber, dn)
+			ok, err := directory.CheckPOSIXIDUnique(d.cm, c, d.cfg.LDAP.BaseDN, posixObjectFilter(directory.POSIXIDUID), directory.POSIXIDUID, *in.POSIX.UIDNumber, dn)
 			if err != nil {
 				return nil, err
 			}
@@ -473,21 +586,30 @@ func (d *Driver) UpdateUser(ctx context.Context, dn string, in directory.UpdateU
 			}
 			mod.Replace("uidNumber", []string{strconv.FormatInt(*in.POSIX.UIDNumber, 10)})
 			changes++
+			posixChanged = true
 		}
 		if in.POSIX.GIDNumber != nil {
 			mod.Replace("gidNumber", []string{strconv.FormatInt(*in.POSIX.GIDNumber, 10)})
 			changes++
+			posixChanged = true
 		}
 		if in.POSIX.HomeDirectory != "" {
 			mod.Replace("unixHomeDirectory", []string{strings.TrimSpace(in.POSIX.HomeDirectory)})
 			changes++
+			posixChanged = true
 		}
 		if in.POSIX.LoginShell != "" {
 			mod.Replace("loginShell", []string{strings.TrimSpace(in.POSIX.LoginShell)})
 			changes++
+			posixChanged = true
 		}
 		if in.POSIX.Gecos != "" {
 			mod.Replace("gecos", []string{strings.TrimSpace(in.POSIX.Gecos)})
+			changes++
+			posixChanged = true
+		}
+		if posixChanged && d.cfg.POSIX.NISDomain != "" {
+			mod.Replace("msSFU30NisDomain", []string{d.cfg.POSIX.NISDomain})
 			changes++
 		}
 	}
@@ -500,7 +622,7 @@ func (d *Driver) UpdateUser(ctx context.Context, dn string, in directory.UpdateU
 			return nil, fmt.Errorf("update user %q: %w", dn, err)
 		}
 	}
-	return d.GetUser(ctx, dn)
+	return d.getUserOnConn(c, dn)
 }
 
 func (d *Driver) SetPassword(ctx context.Context, dn, password string, mustChange bool) error {
@@ -543,6 +665,10 @@ func (d *Driver) SetUserFlags(ctx context.Context, dn string, flags directory.UA
 		return err
 	}
 	defer c.Close()
+	return d.setUserFlagsOnConn(c, dn, flags)
+}
+
+func (d *Driver) setUserFlagsOnConn(c *directory.Conn, dn string, flags directory.UACUpdate) error {
 
 	req := ldap.NewSearchRequest(
 		dn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 10, false,
@@ -631,7 +757,13 @@ func (d *Driver) UnlockUser(ctx context.Context, dn string) error {
 }
 
 func (d *Driver) DisableUser(ctx context.Context, dn, archiveOU string) error {
-	u, err := d.GetUser(ctx, dn)
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+
+	u, err := d.getUserOnConn(c, dn)
 	if err != nil {
 		return err
 	}
@@ -639,11 +771,11 @@ func (d *Driver) DisableUser(ctx context.Context, dn, archiveOU string) error {
 		return directory.ErrProtectedObject
 	}
 	disabled := false
-	if err := d.SetUserFlags(ctx, dn, directory.UACUpdate{Enabled: &disabled}); err != nil {
+	if err := d.setUserFlagsOnConn(c, dn, directory.UACUpdate{Enabled: &disabled}); err != nil {
 		return err
 	}
 	if archiveOU != "" && !strings.EqualFold(directory.ParentDN(dn), archiveOU) {
-		if _, err := d.MoveObject(ctx, dn, archiveOU); err != nil {
+		if _, err := d.moveObjectOnConn(c, dn, archiveOU); err != nil {
 			return fmt.Errorf("account disabled but failed moving to archive OU %q: %w", archiveOU, err)
 		}
 	}
@@ -651,18 +783,19 @@ func (d *Driver) DisableUser(ctx context.Context, dn, archiveOU string) error {
 }
 
 func (d *Driver) DeleteUser(ctx context.Context, dn string) error {
-	u, err := d.GetUser(ctx, dn)
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+
+	u, err := d.getUserOnConn(c, dn)
 	if err != nil {
 		return err
 	}
 	if u.Protected {
 		return directory.ErrProtectedObject
 	}
-	c, err := d.cm.DialService(ctx)
-	if err != nil {
-		return err
-	}
-	defer c.Close()
 
 	if err := c.Del(ldap.NewDelRequest(dn, nil)); err != nil {
 		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
@@ -682,16 +815,23 @@ func (d *Driver) MoveObject(ctx context.Context, dn, targetOUDN string) (string,
 		return "", err
 	}
 	defer c.Close()
+	return d.moveObjectOnConn(c, dn, targetOUDN)
+}
 
+func (d *Driver) moveObjectOnConn(c *directory.Conn, dn, targetOUDN string) (string, error) {
 	rdn := directory.FirstRDN(dn)
+	newDN := rdn + "," + targetOUDN
 	req := ldap.NewModifyDNRequest(dn, rdn, true, targetOUDN)
 	if err := c.ModifyDN(req); err != nil {
 		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
 			return "", directory.ErrNotFound
 		}
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultEntryAlreadyExists) {
+			return "", directory.FormatAlreadyExistsError(newDN, err)
+		}
 		return "", fmt.Errorf("move object %q to %q: %w", dn, targetOUDN, err)
 	}
-	return fmt.Sprintf("%s,%s", rdn, targetOUDN), nil
+	return newDN, nil
 }
 
 func (d *Driver) ListGroups(ctx context.Context, q directory.GroupQuery) (*directory.PageResult[directory.Group], error) {
@@ -715,7 +855,7 @@ func (d *Driver) ListGroups(ctx context.Context, q directory.GroupQuery) (*direc
 
 	attrs := []string{"dn", "cn", "sAMAccountName", "description", "member", "objectSid"}
 	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 {
-		attrs = append(attrs, "gidNumber")
+		attrs = append(attrs, "gidNumber", "msSFU30NisDomain")
 	}
 
 	req := ldap.NewSearchRequest(base, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, 0, false, filter, attrs, nil)
@@ -734,6 +874,15 @@ func (d *Driver) ListGroups(ctx context.Context, q directory.GroupQuery) (*direc
 	sort.Slice(groups, func(i, j int) bool {
 		return strings.ToLower(groups[i].Name) < strings.ToLower(groups[j].Name)
 	})
+	if q.All {
+		return &directory.PageResult[directory.Group]{
+			Items:      groups,
+			Total:      len(groups),
+			Page:       1,
+			PageSize:   len(groups),
+			TotalPages: 1,
+		}, nil
+	}
 	return directory.Paginate(groups, q.Page, q.PageSize), nil
 }
 
@@ -743,10 +892,13 @@ func (d *Driver) GetGroup(ctx context.Context, dn string) (*directory.Group, err
 		return nil, err
 	}
 	defer c.Close()
+	return d.getGroupOnConn(c, dn, true)
+}
 
+func (d *Driver) getGroupOnConn(c *directory.Conn, dn string, enrichMembers bool) (*directory.Group, error) {
 	attrs := []string{"dn", "cn", "sAMAccountName", "description", "member", "objectSid"}
 	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 {
-		attrs = append(attrs, "gidNumber")
+		attrs = append(attrs, "gidNumber", "msSFU30NisDomain")
 	}
 	req := ldap.NewSearchRequest(dn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 10, false, "(objectClass=group)", attrs, nil)
 	res, err := c.Search(req)
@@ -759,7 +911,10 @@ func (d *Driver) GetGroup(ctx context.Context, dn string) (*directory.Group, err
 	if len(res.Entries) == 0 {
 		return nil, directory.ErrNotFound
 	}
-	g := d.entryToGroup(res.Entries[0], true)
+	g := d.entryToGroup(res.Entries[0], enrichMembers)
+	if !enrichMembers {
+		return &g, nil
+	}
 
 	// Enrich member references with sAMAccountName/displayName/mail.
 	memberList := res.Entries[0].GetAttributeValues("member")
@@ -810,14 +965,14 @@ func (d *Driver) CreateGroup(ctx context.Context, in directory.CreateGroupInput)
 	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 && (in.GIDNumber != nil || in.AutoAllocatePOSIX) {
 		gidNumber = in.GIDNumber
 		if gidNumber == nil && (in.AutoAllocatePOSIX || d.cfg.POSIX.AutoAllocate) {
-			next, err := directory.AllocateNextPOSIXID(d.cm, c, d.cfg.LDAP.BaseDN, directory.POSIXIDGID, d.cfg.POSIX.GIDMin, d.cfg.POSIX.GIDMax)
+			next, err := directory.AllocateNextPOSIXID(d.cm, c, d.cfg.LDAP.BaseDN, posixObjectFilter(directory.POSIXIDGID), directory.POSIXIDGID, d.cfg.POSIX.GIDMin, d.cfg.POSIX.GIDMax)
 			if err != nil {
 				return nil, err
 			}
 			gidNumber = &next
 		}
 		if gidNumber != nil {
-			ok, err := directory.CheckPOSIXIDUnique(d.cm, c, d.cfg.LDAP.BaseDN, directory.POSIXIDGID, *gidNumber, "")
+			ok, err := directory.CheckPOSIXIDUnique(d.cm, c, d.cfg.LDAP.BaseDN, posixObjectFilter(directory.POSIXIDGID), directory.POSIXIDGID, *gidNumber, "")
 			if err != nil {
 				return nil, err
 			}
@@ -837,15 +992,18 @@ func (d *Driver) CreateGroup(ctx context.Context, in directory.CreateGroupInput)
 	}
 	if gidNumber != nil {
 		addReq.Attribute("gidNumber", []string{strconv.FormatInt(*gidNumber, 10)})
+		if d.cfg.POSIX.NISDomain != "" {
+			addReq.Attribute("msSFU30NisDomain", []string{d.cfg.POSIX.NISDomain})
+		}
 	}
 
 	if err := c.Add(addReq); err != nil {
 		if ldap.IsErrorWithCode(err, ldap.LDAPResultEntryAlreadyExists) {
-			return nil, directory.ErrAlreadyExists
+			return nil, d.alreadyExistsError(c, dn, name, name, err)
 		}
 		return nil, fmt.Errorf("create group: %w", err)
 	}
-	return d.GetGroup(ctx, dn)
+	return d.getGroupOnConn(c, dn, true)
 }
 
 func (d *Driver) UpdateGroup(ctx context.Context, dn string, in directory.UpdateGroupInput) (*directory.Group, error) {
@@ -866,7 +1024,7 @@ func (d *Driver) UpdateGroup(ctx context.Context, dn string, in directory.Update
 		}
 	}
 	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 && in.GIDNumber != nil {
-		ok, err := directory.CheckPOSIXIDUnique(d.cm, c, d.cfg.LDAP.BaseDN, directory.POSIXIDGID, *in.GIDNumber, dn)
+		ok, err := directory.CheckPOSIXIDUnique(d.cm, c, d.cfg.LDAP.BaseDN, posixObjectFilter(directory.POSIXIDGID), directory.POSIXIDGID, *in.GIDNumber, dn)
 		if err != nil {
 			return nil, err
 		}
@@ -875,6 +1033,10 @@ func (d *Driver) UpdateGroup(ctx context.Context, dn string, in directory.Update
 		}
 		mod.Replace("gidNumber", []string{strconv.FormatInt(*in.GIDNumber, 10)})
 		changes++
+		if d.cfg.POSIX.NISDomain != "" {
+			mod.Replace("msSFU30NisDomain", []string{d.cfg.POSIX.NISDomain})
+			changes++
+		}
 	}
 	if changes > 0 {
 		if err := c.Modify(mod); err != nil {
@@ -884,22 +1046,23 @@ func (d *Driver) UpdateGroup(ctx context.Context, dn string, in directory.Update
 			return nil, fmt.Errorf("update group: %w", err)
 		}
 	}
-	return d.GetGroup(ctx, dn)
+	return d.getGroupOnConn(c, dn, true)
 }
 
 func (d *Driver) DeleteGroup(ctx context.Context, dn string) error {
-	g, err := d.GetGroup(ctx, dn)
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+
+	g, err := d.getGroupOnConn(c, dn, false)
 	if err != nil {
 		return err
 	}
 	if g.Protected {
 		return directory.ErrProtectedObject
 	}
-	c, err := d.cm.DialService(ctx)
-	if err != nil {
-		return err
-	}
-	defer c.Close()
 	if err := c.Del(ldap.NewDelRequest(dn, nil)); err != nil {
 		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
 			return directory.ErrNotFound
@@ -1038,7 +1201,7 @@ func (d *Driver) CreateOU(ctx context.Context, parentDN, name, description strin
 	}
 	if err := c.Add(addReq); err != nil {
 		if ldap.IsErrorWithCode(err, ldap.LDAPResultEntryAlreadyExists) {
-			return nil, directory.ErrAlreadyExists
+			return nil, directory.FormatAlreadyExistsError(dn, err)
 		}
 		return nil, fmt.Errorf("create OU: %w", err)
 	}
@@ -1066,14 +1229,18 @@ func (d *Driver) RenameOU(ctx context.Context, dn, newName string) (string, erro
 	defer c.Close()
 
 	newRDN := "OU=" + ldap.EscapeDN(newName)
+	newDN := newRDN + "," + directory.ParentDN(dn)
 	req := ldap.NewModifyDNRequest(dn, newRDN, true, "")
 	if err := c.ModifyDN(req); err != nil {
 		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
 			return "", directory.ErrNotFound
 		}
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultEntryAlreadyExists) {
+			return "", directory.FormatAlreadyExistsError(newDN, err)
+		}
 		return "", fmt.Errorf("rename OU: %w", err)
 	}
-	return fmt.Sprintf("%s,%s", newRDN, directory.ParentDN(dn)), nil
+	return newDN, nil
 }
 
 func (d *Driver) DeleteOU(ctx context.Context, dn string) error {
@@ -1110,7 +1277,7 @@ func (d *Driver) NextFreePOSIXID(ctx context.Context, kind directory.POSIXIDKind
 	if kind == directory.POSIXIDGID {
 		minID, maxID = d.cfg.POSIX.GIDMin, d.cfg.POSIX.GIDMax
 	}
-	return directory.AllocateNextPOSIXID(d.cm, c, d.cfg.LDAP.BaseDN, kind, minID, maxID)
+	return directory.AllocateNextPOSIXID(d.cm, c, d.cfg.LDAP.BaseDN, posixObjectFilter(kind), kind, minID, maxID)
 }
 
 func (d *Driver) CheckPOSIXIDUnique(ctx context.Context, kind directory.POSIXIDKind, id int64, excludeDN string) (bool, error) {
@@ -1122,7 +1289,7 @@ func (d *Driver) CheckPOSIXIDUnique(ctx context.Context, kind directory.POSIXIDK
 		return false, err
 	}
 	defer c.Close()
-	return directory.CheckPOSIXIDUnique(d.cm, c, d.cfg.LDAP.BaseDN, kind, id, excludeDN)
+	return directory.CheckPOSIXIDUnique(d.cm, c, d.cfg.LDAP.BaseDN, posixObjectFilter(kind), kind, id, excludeDN)
 }
 
 func (d *Driver) entryToUser(e *ldap.Entry) directory.User {
@@ -1179,6 +1346,7 @@ func (d *Driver) entryToUser(e *ldap.Entry) directory.User {
 			HomeDirectory: e.GetAttributeValue("unixHomeDirectory"),
 			LoginShell:    e.GetAttributeValue("loginShell"),
 			Gecos:         e.GetAttributeValue("gecos"),
+			NISDomain:     e.GetAttributeValue("msSFU30NisDomain"),
 		}
 		if v, err := strconv.ParseInt(e.GetAttributeValue("uidNumber"), 10, 64); err == nil {
 			pu.UIDNumber = &v
@@ -1216,6 +1384,7 @@ func (d *Driver) entryToGroup(e *ldap.Entry, _ bool) directory.Group {
 		if v, err := strconv.ParseInt(e.GetAttributeValue("gidNumber"), 10, 64); err == nil {
 			g.GIDNumber = &v
 		}
+		g.NISDomain = e.GetAttributeValue("msSFU30NisDomain")
 	}
 	return g
 }

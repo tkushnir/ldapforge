@@ -21,6 +21,7 @@ data:
       driver: {{ .Values.config.ldap.driver | quote }}
       urls:
         {{- toYaml .Values.config.ldap.urls | nindent 8 }}
+      failover_mode: {{ .Values.config.ldap.failoverMode | default "priority" | quote }}
       starttls: {{ .Values.config.ldap.starttls }}
       allow_insecure: {{ .Values.config.ldap.allowInsecure }}
       insecure_skip_verify: {{ .Values.config.ldap.insecureSkipVerify }}
@@ -45,6 +46,7 @@ data:
       default_shell: {{ .Values.config.posix.defaultShell | quote }}
       home_dir_template: {{ .Values.config.posix.homeDirTemplate | quote }}
       default_gid: {{ .Values.config.posix.defaultGID }}
+      nis_domain: {{ .Values.config.posix.nisDomain | default "" | quote }}
     guardrails:
       archive_ou: {{ .Values.config.guardrails.archiveOU | quote }}
       password_min_length: {{ .Values.config.guardrails.passwordMinLength }}
