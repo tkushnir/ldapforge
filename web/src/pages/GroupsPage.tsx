@@ -171,7 +171,7 @@ export function GroupsPage() {
                 <X className="h-4 w-4" />
               </button>
             </div>
-            {err && <div className="mb-3 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-800">{err}</div>}
+            {err && <div className="mb-3 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-800 [overflow-wrap:anywhere]">{err}</div>}
             <form onSubmit={handleCreate} className="space-y-4">
               <div>
                 <label className="mb-1 block text-xs font-medium text-slate-700">{t('groups.name')} *</label>

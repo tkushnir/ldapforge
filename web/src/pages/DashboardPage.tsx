@@ -135,6 +135,9 @@ export function DashboardPage() {
                 {me.capabilities.supports_must_change_password && <span className="rounded bg-indigo-50 px-2 py-0.5 text-xs text-indigo-700">MustChangePwd</span>}
                 {me.capabilities.supports_account_expires && <span className="rounded bg-indigo-50 px-2 py-0.5 text-xs text-indigo-700">AccountExpires</span>}
                 {me.capabilities.posix_enabled && <span className="rounded bg-emerald-50 px-2 py-0.5 text-xs text-emerald-700">RFC2307 POSIX</span>}
+                {me.capabilities.posix_enabled && me.directory.posix.user_private_group && (
+                  <span className="rounded bg-emerald-50 px-2 py-0.5 text-xs text-emerald-700">UPG (GID=UID)</span>
+                )}
                 {me.capabilities.group_kinds.map((k) => (
                   <span key={k} className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700">{k}</span>
                 ))}

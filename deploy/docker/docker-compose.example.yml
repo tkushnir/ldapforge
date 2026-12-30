@@ -22,8 +22,11 @@ services:
       # Hybrid POSIX mode: "disabled" (SSSD/RID) or "rfc2307" (stored in directory with uniqueness check)
       POSIX_MODE: "disabled"
       POSIX_AUTO_ALLOCATE: "true"
+      POSIX_USER_PRIVATE_GROUP: "false"
       POSIX_UID_MIN: "10000"
       POSIX_UID_MAX: "60000"
+      POSIX_GID_MIN: "10000"
+      POSIX_GID_MAX: "60000"
       # Stateless session encryption key (>= 32 chars)
       SESSION_SECRET: "${SESSION_SECRET}"
       COOKIE_SECURE: "true"

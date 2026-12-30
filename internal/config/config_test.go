@@ -171,3 +171,40 @@ func TestFailoverModeAndNISDomainConfig(t *testing.T) {
 		t.Fatalf("expected failover_mode validation error, got: %v", err)
 	}
 }
+
+func TestPOSIXUserPrivateGroupAndRangesOverlap(t *testing.T) {
+	t.Setenv("LDAP_DRIVER", "samba-ad")
+	t.Setenv("LDAP_URLS", "ldaps://dc1.lab.local:636")
+	t.Setenv("LDAP_BASE_DN", "DC=lab,DC=local")
+	t.Setenv("LDAP_BIND_DN", "CN=svc,CN=Users,DC=lab,DC=local")
+	t.Setenv("LDAP_BIND_PASSWORD", "SuperSecretBindPass!")
+	t.Setenv("POSIX_MODE", "rfc2307")
+	t.Setenv("POSIX_USER_PRIVATE_GROUP", "true")
+	t.Setenv("POSIX_UID_MIN", "20000")
+	t.Setenv("POSIX_UID_MAX", "49999")
+	t.Setenv("POSIX_GID_MIN", "10000")
+	t.Setenv("POSIX_GID_MAX", "19999")
+	t.Setenv("POSIX_DEFAULT_GID", "10000")
+	t.Setenv("SESSION_SECRET", "0123456789abcdef0123456789abcdef")
+	t.Setenv("ROLE_ADMIN_GROUPS", "Admins")
+
+	cfg, err := Load("", "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !cfg.POSIX.UserPrivateGroup {
+		t.Fatal("expected posix.user_private_group=true")
+	}
+	if cfg.POSIX.DefaultGID != 10000 {
+		t.Fatalf("expected posix.default_gid=10000, got %d", cfg.POSIX.DefaultGID)
+	}
+	if cfg.POSIX.RangesOverlap() {
+		t.Fatal("expected disjoint UID [20000..49999] and GID [10000..19999] ranges not to overlap")
+	}
+	if !(POSIXConfig{UIDMin: 10000, UIDMax: 60000, GIDMin: 10000, GIDMax: 60000}).RangesOverlap() {
+		t.Fatal("expected identical UID/GID ranges to report overlap")
+	}
+	if !(POSIXConfig{UIDMin: 10000, UIDMax: 20000, GIDMin: 20000, GIDMax: 30000}).RangesOverlap() {
+		t.Fatal("expected touching UID/GID boundary 20000 to report overlap")
+	}
+}

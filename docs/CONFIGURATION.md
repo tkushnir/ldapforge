@@ -35,8 +35,10 @@ Use `ldapforge --validate-config` to verify configuration before deployment.
 | `OPENLDAP_GROUP_CLASS` | `groupOfNames` | Default group class for OpenLDAP (`groupOfNames` or `posixGroup`) |
 | `POSIX_MODE` | `disabled` (AD) / `rfc2307` (OpenLDAP) | `disabled` (SSSD/RID) or `rfc2307` |
 | `POSIX_AUTO_ALLOCATE` | `true` | Auto-allocate next free UID/GID when omitted |
-| `POSIX_UID_MIN` / `POSIX_UID_MAX` | `10000` / `60000` | Allocation bounds for `uidNumber` |
-| `POSIX_GID_MIN` / `POSIX_GID_MAX` | `10000` / `60000` | Allocation bounds for `gidNumber` |
+| `POSIX_USER_PRIVATE_GROUP` | `false` | Default to Unix User Private Group mode (`gidNumber = uidNumber`) for newly created POSIX users (for SSSD `auto_private_groups = hybrid`) |
+| `POSIX_UID_MIN` / `POSIX_UID_MAX` | `10000` / `60000` | Allocation bounds for `uidNumber` (keep disjoint from GID bounds when using UPG) |
+| `POSIX_GID_MIN` / `POSIX_GID_MAX` | `10000` / `60000` | Allocation bounds for `gidNumber` (keep disjoint from UID bounds when using UPG) |
+| `POSIX_DEFAULT_GID` | `0` | Optional fallback primary `gidNumber` for newly created POSIX users when UPG is not used (`0` = leave unset on Samba AD) |
 | `POSIX_DEFAULT_SHELL` | `/bin/bash` | Default `loginShell` |
 | `POSIX_HOME_DIR_TEMPLATE` | `/home/{{.Username}}` | Template for `unixHomeDirectory` / `homeDirectory` |
 | `POSIX_NIS_DOMAIN` | `""` | Optional Samba AD `msSFU30NisDomain` value written alongside RFC2307 POSIX attributes |
@@ -51,6 +53,78 @@ Use `ldapforge --validate-config` to verify configuration before deployment.
 | `AUTH_RATE_LIMIT_RPM` / `AUTH_RATE_LIMIT_BURST` | `10` / `5` | Rate limit per IP and per username on direct LDAP login |
 | `ROLES_FILE` / `ROLES_YAML` | `""` | Path or inline YAML defining custom RBAC roles & UI presets |
 | `ROLE_ADMIN_GROUPS` / `ROLE_HELPDESK_GROUPS` / `ROLE_READONLY_GROUPS` | `""` | Built-in role group mappings when `roles.yaml` is not supplied |
+
+## POSIX / RFC2307 & User Private Groups (SSSD)
+
+### Why Active Directory / Samba AD Forbids a Group Named After a User
+
+In traditional Unix `/etc/passwd` + `/etc/group`, each user typically has a private primary group sharing the same name and numeric ID (`alice:alice`, `uid=20001`, `gid=20001`).
+
+In **Active Directory and Samba AD**, however, `sAMAccountName` is globally unique across **all** security principals in the domain — users, groups, and computers share one namespace. Because of this directory-level constraint, Samba AD rejects creating a group with the same `sAMAccountName` as an existing user (even in a different OU) with `LDAPResultEntryAlreadyExists`.
+
+### Recommended Pattern for Linux Clients Using SSSD
+
+When Linux hosts join Samba AD via **SSSD** with RFC2307 attributes (`id_provider = ad`, `ldap_id_mapping = false`), do **not** create duplicate per-user groups in AD. Instead, enable SSSD's built-in `auto_private_groups` feature so SSSD synthesizes a User Private Group (`<username>`, `GID = uidNumber`) locally:
+
+```ini
+[domain/corp.local]
+id_provider = ad
+ldap_id_mapping = false
+auto_private_groups = hybrid   # or "true"
+```
+
+* **`auto_private_groups = hybrid`** *(recommended when mixing UPG users and shared primary groups)*:
+  * If a user has `uidNumber == gidNumber` and **no** real AD group owns that `gidNumber`, SSSD automatically creates a private group `<username>` with `GID = uidNumber`.
+  * If a user's `gidNumber` matches an existing AD group (for example `Domain Users` or a team group), SSSD uses that real AD group as their primary group.
+* **`auto_private_groups = true`**: SSSD ignores the user's `gidNumber` attribute in AD and unconditionally synthesizes a private `<username>` group (`GID = uidNumber`) for every POSIX user.
+
+After updating `sssd.conf` on a Linux host, flush the SSSD cache and verify:
+
+```bash
+systemctl stop sssd && rm -rf /var/lib/sss/db/* && systemctl start sssd
+id alice
+getent group alice
+```
+
+### Configuring LDAPForge for User Private Groups
+
+1. Enable `posix.user_private_group` (`POSIX_USER_PRIVATE_GROUP=true` or Helm `config.posix.userPrivateGroup: true`) so new POSIX users default to `gidNumber = uidNumber`.
+2. **Keep UID and GID allocation ranges disjoint** so a real AD group's `gidNumber` can never collide with a user's synthetic private group (`GID = uidNumber`):
+
+```yaml
+# Helm values.yaml example
+config:
+  posix:
+    mode: "rfc2307"
+    autoAllocate: true
+    userPrivateGroup: true
+    uidMin: 20000
+    uidMax: 49999
+    gidMin: 10000
+    gidMax: 19999
+    defaultShell: "/bin/bash"
+    homeDirTemplate: "/home/{{.Username}}"
+    nisDomain: "corp"
+```
+
+Or via environment variables:
+
+```bash
+POSIX_MODE=rfc2307
+POSIX_AUTO_ALLOCATE=true
+POSIX_USER_PRIVATE_GROUP=true
+POSIX_UID_MIN=20000
+POSIX_UID_MAX=49999
+POSIX_GID_MIN=10000
+POSIX_GID_MAX=19999
+POSIX_NIS_DOMAIN=corp
+```
+
+Behavior and safeguards in LDAPForge:
+* **Per-user override in UI & API:** On the Create User page, the **User Private Group (`GID = UID`)** checkbox defaults to `posix.user_private_group` and can be toggled per user (sending `user_private_group: true|false`), which fits `auto_private_groups = hybrid`. On the User Detail page, a **`= UID`** button lets administrators convert existing users in one click.
+* **Collision protection:** When allocating or validating a UPG user's ID, LDAPForge ensures the chosen ID is unused by both users (`uidNumber`) and real groups (`gidNumber`). When `posix.user_private_group` is enabled, group GID auto-allocation also skips existing user `uidNumber` values, and LDAPForge logs a startup warning if `uid_min..uid_max` and `gid_min..gid_max` overlap.
+
+> **Note for Samba Winbind (`idmap_ad`) environments:** Winbind does not support `auto_private_groups`; `unix_primary_group = yes` requires a real AD group object for every user's `gidNumber`. Under Winbind, either assign a shared primary group (`Domain Users`) with `umask 0022`/`0077` and supplementary AD groups, or create per-user AD groups with a distinct naming prefix/suffix (e.g. `upg-alice`).
 
 ## OIDC Integration
 

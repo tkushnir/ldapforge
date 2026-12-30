@@ -154,6 +154,28 @@ func TestSambaADLiveIntegration(t *testing.T) {
 		t.Fatalf("expected ErrDuplicatePOSIXID, got %v", err)
 	}
 
+	// Verify per-user UPG mode assigns gidNumber == uidNumber without creating an AD group.
+	upgTrue := true
+	upgUser, err := drv.CreateUser(ctx, directory.CreateUserInput{
+		Username:          "inttestupg",
+		DisplayName:       "Integration UPG User",
+		TargetOU:          renamedDN,
+		Password:          "Str0ng!IntTestPass",
+		AutoAllocatePOSIX: true,
+		UserPrivateGroup:  &upgTrue,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(UPG) failed: %v", err)
+	}
+	if upgUser.POSIX == nil || upgUser.POSIX.UIDNumber == nil || upgUser.POSIX.GIDNumber == nil ||
+		*upgUser.POSIX.UIDNumber != *upgUser.POSIX.GIDNumber {
+		_ = drv.DeleteUser(ctx, upgUser.DN)
+		t.Fatalf("expected UPG user gidNumber == uidNumber, got %+v", upgUser.POSIX)
+	}
+	if err := drv.DeleteUser(ctx, upgUser.DN); err != nil {
+		t.Fatalf("DeleteUser(UPG) failed: %v", err)
+	}
+
 	// Verify non-empty OU deletion fails with ErrNotEmpty
 	if err := drv.DeleteOU(ctx, renamedDN); !errors.Is(err, directory.ErrNotEmpty) {
 		t.Fatalf("expected ErrNotEmpty deleting non-empty OU, got %v", err)

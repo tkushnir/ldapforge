@@ -401,6 +401,10 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 	var posixUID, posixGID *int64
 	var homeDir, loginShell, gecos string
 	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 && (in.POSIX != nil || in.AutoAllocatePOSIX) {
+		wantUPG := d.cfg.POSIX.UserPrivateGroup
+		if in.UserPrivateGroup != nil {
+			wantUPG = *in.UserPrivateGroup
+		}
 		if in.POSIX != nil {
 			posixUID = in.POSIX.UIDNumber
 			posixGID = in.POSIX.GIDNumber
@@ -408,8 +412,19 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 			loginShell = strings.TrimSpace(in.POSIX.LoginShell)
 			gecos = strings.TrimSpace(in.POSIX.Gecos)
 		}
+		useUPG := wantUPG && posixGID == nil
 		if posixUID == nil && (in.AutoAllocatePOSIX || d.cfg.POSIX.AutoAllocate) {
-			next, err := directory.AllocateNextPOSIXID(d.cm, c, d.cfg.LDAP.BaseDN, posixObjectFilter(directory.POSIXIDUID), directory.POSIXIDUID, d.cfg.POSIX.UIDMin, d.cfg.POSIX.UIDMax)
+			var next int64
+			if useUPG {
+				next, err = directory.AllocateNextPOSIXIDExcluding(
+					d.cm, c, d.cfg.LDAP.BaseDN,
+					posixObjectFilter(directory.POSIXIDUID), directory.POSIXIDUID,
+					posixObjectFilter(directory.POSIXIDGID), directory.POSIXIDGID,
+					d.cfg.POSIX.UIDMin, d.cfg.POSIX.UIDMax,
+				)
+			} else {
+				next, err = directory.AllocateNextPOSIXID(d.cm, c, d.cfg.LDAP.BaseDN, posixObjectFilter(directory.POSIXIDUID), directory.POSIXIDUID, d.cfg.POSIX.UIDMin, d.cfg.POSIX.UIDMax)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -422,6 +437,17 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 			}
 			if !ok {
 				return nil, fmt.Errorf("%w: uidNumber %d", directory.ErrDuplicatePOSIXID, *posixUID)
+			}
+			if useUPG {
+				ok, err := directory.CheckPOSIXIDUnique(d.cm, c, d.cfg.LDAP.BaseDN, posixObjectFilter(directory.POSIXIDGID), directory.POSIXIDGID, *posixUID, "")
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					return nil, fmt.Errorf("%w: gidNumber %d is already used by an existing group", directory.ErrDuplicatePOSIXID, *posixUID)
+				}
+				g := *posixUID
+				posixGID = &g
 			}
 		}
 		if posixGID == nil && d.cfg.POSIX.DefaultGID > 0 {
@@ -964,7 +990,17 @@ func (d *Driver) CreateGroup(ctx context.Context, in directory.CreateGroupInput)
 	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 && (in.GIDNumber != nil || in.AutoAllocatePOSIX) {
 		gidNumber = in.GIDNumber
 		if gidNumber == nil && (in.AutoAllocatePOSIX || d.cfg.POSIX.AutoAllocate) {
-			next, err := directory.AllocateNextPOSIXID(d.cm, c, d.cfg.LDAP.BaseDN, posixObjectFilter(directory.POSIXIDGID), directory.POSIXIDGID, d.cfg.POSIX.GIDMin, d.cfg.POSIX.GIDMax)
+			var next int64
+			if d.cfg.POSIX.UserPrivateGroup {
+				next, err = directory.AllocateNextPOSIXIDExcluding(
+					d.cm, c, d.cfg.LDAP.BaseDN,
+					posixObjectFilter(directory.POSIXIDGID), directory.POSIXIDGID,
+					posixObjectFilter(directory.POSIXIDUID), directory.POSIXIDUID,
+					d.cfg.POSIX.GIDMin, d.cfg.POSIX.GIDMax,
+				)
+			} else {
+				next, err = directory.AllocateNextPOSIXID(d.cm, c, d.cfg.LDAP.BaseDN, posixObjectFilter(directory.POSIXIDGID), directory.POSIXIDGID, d.cfg.POSIX.GIDMin, d.cfg.POSIX.GIDMax)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -1273,8 +1309,18 @@ func (d *Driver) NextFreePOSIXID(ctx context.Context, kind directory.POSIXIDKind
 	}
 	defer c.Close()
 	minID, maxID := d.cfg.POSIX.UIDMin, d.cfg.POSIX.UIDMax
+	excludeKind := directory.POSIXIDGID
 	if kind == directory.POSIXIDGID {
 		minID, maxID = d.cfg.POSIX.GIDMin, d.cfg.POSIX.GIDMax
+		excludeKind = directory.POSIXIDUID
+	}
+	if d.cfg.POSIX.UserPrivateGroup {
+		return directory.AllocateNextPOSIXIDExcluding(
+			d.cm, c, d.cfg.LDAP.BaseDN,
+			posixObjectFilter(kind), kind,
+			posixObjectFilter(excludeKind), excludeKind,
+			minID, maxID,
+		)
 	}
 	return directory.AllocateNextPOSIXID(d.cm, c, d.cfg.LDAP.BaseDN, posixObjectFilter(kind), kind, minID, maxID)
 }

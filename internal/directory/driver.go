@@ -181,6 +181,7 @@ type CreateUserInput struct {
 	Groups             []string   `json:"groups,omitempty"`
 	POSIX              *POSIXUser `json:"posix,omitempty"`
 	AutoAllocatePOSIX  bool       `json:"auto_allocate_posix"`
+	UserPrivateGroup   *bool      `json:"user_private_group,omitempty"`
 }
 
 type UpdateUserInput struct {

@@ -429,7 +429,11 @@ export function UserDetailPage() {
                           onClick={async () => {
                             try {
                               const r = await api.nextPOSIXID('uid');
-                              setUidNumber(String(r.id));
+                              const nextStr = String(r.id);
+                              if (me.directory.posix.user_private_group && (!gidNumber || gidNumber === uidNumber)) {
+                                setGidNumber(nextStr);
+                              }
+                              setUidNumber(nextStr);
                             } catch (e) {
                               setNotice({ kind: 'err', text: String(e) });
                             }
@@ -444,13 +448,26 @@ export function UserDetailPage() {
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-medium text-slate-700">{t('users.gidNumber')}</label>
-                    <input
-                      type="number"
-                      disabled={!isEditable('posix') && !isEditable('uidNumber')}
-                      value={gidNumber}
-                      onChange={(e) => setGidNumber(e.target.value)}
-                      className="w-full rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-sm disabled:bg-slate-50"
-                    />
+                    <div className="flex gap-1.5">
+                      <input
+                        type="number"
+                        disabled={!isEditable('posix') && !isEditable('uidNumber')}
+                        value={gidNumber}
+                        onChange={(e) => setGidNumber(e.target.value)}
+                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-sm disabled:bg-slate-50"
+                      />
+                      {(isEditable('posix') || isEditable('uidNumber')) && (
+                        <button
+                          type="button"
+                          disabled={!uidNumber}
+                          onClick={() => setGidNumber(uidNumber)}
+                          title={t('users.setGidToUidTitle')}
+                          className="shrink-0 rounded-lg border border-slate-300 px-2 font-mono text-xs text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+                        >
+                          {t('users.setGidToUid')}
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <div>
                     <label className="mb-1 block text-xs font-medium text-slate-700">{t('users.homeDirectory')}</label>

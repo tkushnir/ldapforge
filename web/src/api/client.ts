@@ -59,10 +59,12 @@ export interface MeResponse {
     posix: {
       mode: string;
       auto_allocate: boolean;
+      user_private_group: boolean;
       uid_min: number;
       uid_max: number;
       gid_min: number;
       gid_max: number;
+      default_gid: number;
       default_shell: string;
       home_dir_template: string;
     };

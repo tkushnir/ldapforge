@@ -39,6 +39,7 @@ data:
     posix:
       mode: {{ .Values.config.posix.mode | quote }}
       auto_allocate: {{ .Values.config.posix.autoAllocate }}
+      user_private_group: {{ .Values.config.posix.userPrivateGroup }}
       uid_min: {{ .Values.config.posix.uidMin }}
       uid_max: {{ .Values.config.posix.uidMax }}
       gid_min: {{ .Values.config.posix.gidMin }}

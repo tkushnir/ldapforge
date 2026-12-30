@@ -83,16 +83,22 @@ type LDAPConfig struct {
 }
 
 type POSIXConfig struct {
-	Mode            string `yaml:"mode"`
-	AutoAllocate    bool   `yaml:"auto_allocate"`
-	UIDMin          int64  `yaml:"uid_min"`
-	UIDMax          int64  `yaml:"uid_max"`
-	GIDMin          int64  `yaml:"gid_min"`
-	GIDMax          int64  `yaml:"gid_max"`
-	DefaultShell    string `yaml:"default_shell"`
-	HomeDirTemplate string `yaml:"home_dir_template"`
-	DefaultGID      int64  `yaml:"default_gid"`
-	NISDomain       string `yaml:"nis_domain"`
+	Mode             string `yaml:"mode"`
+	AutoAllocate     bool   `yaml:"auto_allocate"`
+	UserPrivateGroup bool   `yaml:"user_private_group"`
+	UIDMin           int64  `yaml:"uid_min"`
+	UIDMax           int64  `yaml:"uid_max"`
+	GIDMin           int64  `yaml:"gid_min"`
+	GIDMax           int64  `yaml:"gid_max"`
+	DefaultShell     string `yaml:"default_shell"`
+	HomeDirTemplate  string `yaml:"home_dir_template"`
+	DefaultGID       int64  `yaml:"default_gid"`
+	NISDomain        string `yaml:"nis_domain"`
+}
+
+// RangesOverlap reports whether the configured POSIX UID and GID allocation ranges overlap.
+func (p POSIXConfig) RangesOverlap() bool {
+	return p.UIDMin <= p.GIDMax && p.GIDMin <= p.UIDMax
 }
 
 type GuardrailsConfig struct {
@@ -328,6 +334,9 @@ func applyEnvOverrides(cfg *Config) error {
 
 	setStr(&cfg.POSIX.Mode, "POSIX_MODE")
 	if err = setBool(&cfg.POSIX.AutoAllocate, "POSIX_AUTO_ALLOCATE"); err != nil {
+		return err
+	}
+	if err = setBool(&cfg.POSIX.UserPrivateGroup, "POSIX_USER_PRIVATE_GROUP"); err != nil {
 		return err
 	}
 	if err = setInt64(&cfg.POSIX.UIDMin, "POSIX_UID_MIN"); err != nil {

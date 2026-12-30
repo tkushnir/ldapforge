@@ -23,9 +23,10 @@ import (
 )
 
 type mockDriver struct {
-	users   map[string]directory.User
-	groups  map[string]directory.Group
-	pingErr error
+	users          map[string]directory.User
+	groups         map[string]directory.Group
+	pingErr        error
+	lastCreateUser directory.CreateUserInput
 }
 
 func (m *mockDriver) Name() string { return "samba-ad" }
@@ -83,6 +84,7 @@ func (m *mockDriver) GetUser(_ context.Context, dn string) (*directory.User, err
 	return &u, nil
 }
 func (m *mockDriver) CreateUser(_ context.Context, in directory.CreateUserInput) (*directory.User, error) {
+	m.lastCreateUser = in
 	dn := "CN=" + in.Username + "," + in.TargetOU
 	u := directory.User{DN: dn, ID: directory.EncodeDN(dn), Username: in.Username, DisplayName: in.DisplayName, Email: in.Email, OU: in.TargetOU, Enabled: true}
 	m.users[dn] = u
@@ -208,6 +210,16 @@ func newTestServer(t *testing.T, auditBuf *bytes.Buffer) (*httptest.Server, *moc
 			BaseDN:      "DC=lab,DC=local",
 			UserBaseDN:  "OU=Users,DC=lab,DC=local",
 			GroupBaseDN: "OU=Groups,DC=lab,DC=local",
+		},
+		POSIX: config.POSIXConfig{
+			Mode:             config.POSIXModeRFC2307,
+			AutoAllocate:     true,
+			UserPrivateGroup: true,
+			UIDMin:           20000,
+			UIDMax:           49999,
+			GIDMin:           10000,
+			GIDMax:           19999,
+			DefaultGID:       10000,
 		},
 		Guardrails: config.GuardrailsConfig{PasswordMinLength: 14},
 		Auth: config.AuthConfig{
@@ -506,5 +518,44 @@ func TestAPIListPaginationBeyond200AndPOSIXFilter(t *testing.T) {
 	r.Body.Close()
 	if opRes.Total != 260 {
 		t.Fatalf("expected posix filter ignored when posix field is hidden, got total=%d", opRes.Total)
+	}
+}
+
+func TestAPIMeExposesUPGAndForwardsCreateUserUPG(t *testing.T) {
+	var auditBuf bytes.Buffer
+	ts, drv := newTestServer(t, &auditBuf)
+	admCookies, admCSRF := loginAs(t, ts.URL, "admin")
+
+	r := doReq(t, http.MethodGet, ts.URL+"/api/v1/me", admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/v1/me, got %d", r.StatusCode)
+	}
+	var me struct {
+		Directory struct {
+			POSIX struct {
+				UserPrivateGroup bool  `json:"user_private_group"`
+				DefaultGID       int64 `json:"default_gid"`
+			} `json:"posix"`
+		} `json:"directory"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&me)
+	r.Body.Close()
+	if !me.Directory.POSIX.UserPrivateGroup || me.Directory.POSIX.DefaultGID != 10000 {
+		t.Fatalf("expected /api/v1/me to expose user_private_group=true and default_gid=10000, got %+v", me.Directory.POSIX)
+	}
+
+	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/users", admCookies, admCSRF, map[string]any{
+		"username":            "upguser",
+		"display_name":        "UPG User",
+		"password":            "Str0ngPass1234!",
+		"auto_allocate_posix": true,
+		"user_private_group":  true,
+	})
+	if r.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 creating UPG user, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+	if drv.lastCreateUser.UserPrivateGroup == nil || !*drv.lastCreateUser.UserPrivateGroup {
+		t.Fatalf("expected CreateUserInput.UserPrivateGroup=true forwarded to driver, got %+v", drv.lastCreateUser.UserPrivateGroup)
 	}
 }

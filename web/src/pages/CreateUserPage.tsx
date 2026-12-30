@@ -45,11 +45,12 @@ export function CreateUserPage() {
 
   // POSIX state
   const [autoPOSIX, setAutoPOSIX] = useState(me?.directory.posix.auto_allocate ?? true);
+  const [userPrivateGroup, setUserPrivateGroup] = useState(me?.directory.posix.user_private_group ?? false);
   const [uidNumber, setUidNumber] = useState('');
   const [gidNumber, setGidNumber] = useState('');
   const [homeDir, setHomeDir] = useState('');
   const [loginShell, setLoginShell] = useState(me?.directory.posix.default_shell ?? '/bin/bash');
-  const [uidCheck, setUidCheck] = useState<'idle' | 'unique' | 'taken'>('idle');
+  const [uidCheck, setUidCheck] = useState<'idle' | 'unique' | 'taken' | 'taken_group'>('idle');
 
   const [pwModalOpen, setPwModalOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -76,7 +77,12 @@ export function CreateUserPage() {
       const res = await api.nextPOSIXID('uid');
       setUidNumber(String(res.id));
       setAutoPOSIX(false);
-      setUidCheck('unique');
+      if (userPrivateGroup) {
+        const gidRes = await api.checkPOSIXID('gid', res.id);
+        setUidCheck(gidRes.unique ? 'unique' : 'taken_group');
+      } else {
+        setUidCheck('unique');
+      }
     } catch (e) {
       if (e instanceof APIError) setError(e.message);
     }
@@ -87,7 +93,16 @@ export function CreateUserPage() {
     if (!Number.isInteger(num) || num <= 0) return;
     try {
       const res = await api.checkPOSIXID('uid', num);
-      setUidCheck(res.unique ? 'unique' : 'taken');
+      if (!res.unique) {
+        setUidCheck('taken');
+        return;
+      }
+      if (userPrivateGroup) {
+        const gidRes = await api.checkPOSIXID('gid', num);
+        setUidCheck(gidRes.unique ? 'unique' : 'taken_group');
+        return;
+      }
+      setUidCheck('unique');
     } catch (e) {
       if (e instanceof APIError) setError(e.message);
     }
@@ -122,10 +137,11 @@ export function CreateUserPage() {
       };
       if (me.capabilities.posix_enabled) {
         payload.auto_allocate_posix = autoPOSIX;
-        if (!autoPOSIX || uidNumber || gidNumber || homeDir || loginShell) {
+        payload.user_private_group = userPrivateGroup;
+        if (!autoPOSIX || uidNumber || (!userPrivateGroup && gidNumber) || homeDir || loginShell) {
           payload.posix = {
             uid_number: uidNumber ? Number(uidNumber) : null,
-            gid_number: gidNumber ? Number(gidNumber) : null,
+            gid_number: userPrivateGroup ? null : (gidNumber ? Number(gidNumber) : null),
             home_directory: homeDir,
             login_shell: loginShell,
           };
@@ -155,7 +171,7 @@ export function CreateUserPage() {
       {error && (
         <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-          <span>{error}</span>
+          <span className="min-w-0 [overflow-wrap:anywhere]">{error}</span>
         </div>
       )}
 
@@ -370,13 +386,30 @@ export function CreateUserPage() {
         {/* POSIX section when RFC2307 enabled */}
         {me.capabilities.posix_enabled && (canEdit('posix') || canEdit('uidNumber')) && (
           <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">{t('users.posixSection')}</h2>
-              <label className="flex items-center gap-2 text-xs font-medium text-slate-700">
-                <input type="checkbox" checked={autoPOSIX} onChange={(e) => setAutoPOSIX(e.target.checked)} className="accent-indigo-600" />
-                <span>{t('users.autoAllocate')}</span>
-              </label>
+              <div className="flex flex-wrap items-center gap-4">
+                <label className="flex items-center gap-2 text-xs font-medium text-slate-700">
+                  <input type="checkbox" checked={autoPOSIX} onChange={(e) => setAutoPOSIX(e.target.checked)} className="accent-indigo-600" />
+                  <span>{t('users.autoAllocate')}</span>
+                </label>
+                <label className="flex items-center gap-2 text-xs font-medium text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={userPrivateGroup}
+                    onChange={(e) => {
+                      setUserPrivateGroup(e.target.checked);
+                      setUidCheck('idle');
+                    }}
+                    className="accent-indigo-600"
+                  />
+                  <span>{t('users.userPrivateGroup')}</span>
+                </label>
+              </div>
             </div>
+            {userPrivateGroup && (
+              <p className="text-xs text-slate-500">{t('users.userPrivateGroupHint')}</p>
+            )}
             <div className="grid gap-4 sm:grid-cols-2">
               <div>
                 <label className="mb-1 block text-xs font-medium text-slate-700">{t('users.uidNumber')}</label>
@@ -420,14 +453,25 @@ export function CreateUserPage() {
                     <AlertCircle className="h-3.5 w-3.5" /> {t('users.idTaken')}
                   </p>
                 )}
+                {uidCheck === 'taken_group' && (
+                  <p className="mt-1 flex items-center gap-1 text-xs text-rose-700">
+                    <AlertCircle className="h-3.5 w-3.5" /> {t('users.idTakenByGroup')}
+                  </p>
+                )}
               </div>
               <div>
                 <label className="mb-1 block text-xs font-medium text-slate-700">{t('users.gidNumber')}</label>
                 <input
                   type="number"
-                  value={gidNumber}
+                  disabled={userPrivateGroup}
+                  value={userPrivateGroup ? uidNumber : gidNumber}
                   onChange={(e) => setGidNumber(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
+                  placeholder={
+                    userPrivateGroup
+                      ? (autoPOSIX ? t('users.gidSameAsUid') : '= UID')
+                      : (me.directory.posix.default_gid > 0 ? String(me.directory.posix.default_gid) : '')
+                  }
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm disabled:bg-slate-50"
                 />
               </div>
               <div>
@@ -482,7 +526,7 @@ export function CreateUserPage() {
           </Link>
           <button
             type="submit"
-            disabled={submitting || uidCheck === 'taken'}
+            disabled={submitting || uidCheck === 'taken' || uidCheck === 'taken_group'}
             className="rounded-lg bg-indigo-600 px-5 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
           >
             {t('app.create')}

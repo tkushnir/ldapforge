@@ -639,3 +639,116 @@ func TestPOSIXGIDAllocationIgnoresUserOnlyGIDNumber(t *testing.T) {
 		t.Fatalf("expected NextFreePOSIXID(gid)=10001 after group took 10000, got %d (err=%v)", nextGID2, err)
 	}
 }
+
+func TestPOSIXUserPrivateGroupMode(t *testing.T) {
+	dc1 := newMockLDAPServer(t)
+	dc1.mu.Lock()
+	// Existing group occupies gidNumber=10000 inside overlapping range [10000..60000].
+	dc1.entries[strings.ToLower("CN=staff,OU=Groups,DC=lab,DC=local")] = mockLDAPEntry{
+		DN: "CN=staff,OU=Groups,DC=lab,DC=local",
+		Attrs: map[string][]string{
+			"objectClass":    {"top", "group"},
+			"cn":             {"staff"},
+			"sAMAccountName": {"staff"},
+			"gidNumber":      {"10000"},
+		},
+	}
+	dc1.mu.Unlock()
+
+	drv := newMockDriver(t, []string{dc1.URL()}, config.FailoverModePriority)
+	drv.cfg.POSIX.UserPrivateGroup = true
+	drv.cfg.POSIX.DefaultGID = 10000
+	ctx := context.Background()
+
+	// 1. Default UPG mode: auto-allocated user skips group GID 10000 and sets gidNumber == uidNumber == 10001.
+	alice, err := drv.CreateUser(ctx, directory.CreateUserInput{
+		Username:          "alice",
+		DisplayName:       "Alice",
+		TargetOU:          "OU=Users,DC=lab,DC=local",
+		AutoAllocatePOSIX: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(alice UPG): %v", err)
+	}
+	if alice.POSIX == nil || alice.POSIX.UIDNumber == nil || alice.POSIX.GIDNumber == nil {
+		t.Fatalf("expected POSIX UID and GID on UPG user, got %+v", alice.POSIX)
+	}
+	if *alice.POSIX.UIDNumber != 10001 || *alice.POSIX.GIDNumber != 10001 {
+		t.Fatalf("expected alice uidNumber=10001 gidNumber=10001, got uid=%d gid=%d", *alice.POSIX.UIDNumber, *alice.POSIX.GIDNumber)
+	}
+
+	// 2. Per-user opt-out: UserPrivateGroup=false falls back to DefaultGID=10000.
+	upgFalse := false
+	bob, err := drv.CreateUser(ctx, directory.CreateUserInput{
+		Username:          "bob",
+		DisplayName:       "Bob",
+		TargetOU:          "OU=Users,DC=lab,DC=local",
+		AutoAllocatePOSIX: true,
+		UserPrivateGroup:  &upgFalse,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(bob non-UPG): %v", err)
+	}
+	if bob.POSIX == nil || bob.POSIX.UIDNumber == nil || bob.POSIX.GIDNumber == nil {
+		t.Fatalf("expected POSIX UID and GID on bob, got %+v", bob.POSIX)
+	}
+	if *bob.POSIX.UIDNumber != 10002 || *bob.POSIX.GIDNumber != 10000 {
+		t.Fatalf("expected bob uidNumber=10002 gidNumber=10000 (DefaultGID), got uid=%d gid=%d", *bob.POSIX.UIDNumber, *bob.POSIX.GIDNumber)
+	}
+
+	// 3. Manual UPG UID colliding with existing group GID 10000 must fail with ErrDuplicatePOSIXID.
+	upgTrue := true
+	collidingUID := int64(10000)
+	_, err = drv.CreateUser(ctx, directory.CreateUserInput{
+		Username:         "carol",
+		DisplayName:      "Carol",
+		TargetOU:         "OU=Users,DC=lab,DC=local",
+		UserPrivateGroup: &upgTrue,
+		POSIX:            &directory.POSIXUser{UIDNumber: &collidingUID},
+	})
+	if !errors.Is(err, directory.ErrDuplicatePOSIXID) || !strings.Contains(err.Error(), "existing group") {
+		t.Fatalf("expected ErrDuplicatePOSIXID mentioning existing group, got %v", err)
+	}
+
+	// 4. Auto-allocating a new group in UPG mode must skip user UIDs 10001 and 10002 -> allocate 10003.
+	eng, err := drv.CreateGroup(ctx, directory.CreateGroupInput{
+		Name:              "eng",
+		TargetOU:          "OU=Groups,DC=lab,DC=local",
+		AutoAllocatePOSIX: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateGroup(eng auto): %v", err)
+	}
+	if eng.GIDNumber == nil || *eng.GIDNumber != 10003 {
+		t.Fatalf("expected eng gidNumber=10003 (skipping user UIDs 10001/10002), got %+v", eng.GIDNumber)
+	}
+
+	// 5. NextFreePOSIXID respects UPG exclusion in both directions.
+	nextUID, err := drv.NextFreePOSIXID(ctx, directory.POSIXIDUID)
+	if err != nil || nextUID != 10004 {
+		t.Fatalf("expected NextFreePOSIXID(uid)=10004 (skipping group 10003), got %d (err=%v)", nextUID, err)
+	}
+	nextGID, err := drv.NextFreePOSIXID(ctx, directory.POSIXIDGID)
+	if err != nil || nextGID != 10004 {
+		t.Fatalf("expected NextFreePOSIXID(gid)=10004, got %d (err=%v)", nextGID, err)
+	}
+
+	// 6. Per-user opt-in when server UserPrivateGroup=false still sets gidNumber == uidNumber.
+	drv.cfg.POSIX.UserPrivateGroup = false
+	dave, err := drv.CreateUser(ctx, directory.CreateUserInput{
+		Username:          "dave",
+		DisplayName:       "Dave",
+		TargetOU:          "OU=Users,DC=lab,DC=local",
+		AutoAllocatePOSIX: true,
+		UserPrivateGroup:  &upgTrue,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(dave per-user UPG opt-in): %v", err)
+	}
+	if dave.POSIX == nil || dave.POSIX.UIDNumber == nil || dave.POSIX.GIDNumber == nil {
+		t.Fatalf("expected POSIX UID and GID on dave, got %+v", dave.POSIX)
+	}
+	if *dave.POSIX.UIDNumber != 10004 || *dave.POSIX.GIDNumber != 10004 {
+		t.Fatalf("expected dave uidNumber=10004 gidNumber=10004, got uid=%d gid=%d", *dave.POSIX.UIDNumber, *dave.POSIX.GIDNumber)
+	}
+}

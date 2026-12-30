@@ -104,6 +104,9 @@ config:
   posix:
     mode: "disabled" # disabled | rfc2307
     autoAllocate: true
+    # Set gidNumber = uidNumber by default for new POSIX users (for SSSD auto_private_groups = hybrid).
+    # When enabled, keep uidMin..uidMax and gidMin..gidMax non-overlapping (e.g. UID 20000-49999, GID 10000-19999).
+    userPrivateGroup: false
     uidMin: 10000
     uidMax: 60000
     gidMin: 10000

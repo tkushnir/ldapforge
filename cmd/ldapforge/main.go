@@ -73,6 +73,15 @@ func run() int {
 	logger := initLogger(cfg.Log)
 	slog.SetDefault(logger)
 
+	if cfg.POSIX.Mode == config.POSIXModeRFC2307 && cfg.POSIX.UserPrivateGroup && cfg.POSIX.RangesOverlap() {
+		logger.Warn("posix.user_private_group is enabled with overlapping UID and GID ranges; configure disjoint uid_min..uid_max and gid_min..gid_max ranges for SSSD auto_private_groups",
+			"uid_min", cfg.POSIX.UIDMin,
+			"uid_max", cfg.POSIX.UIDMax,
+			"gid_min", cfg.POSIX.GIDMin,
+			"gid_max", cfg.POSIX.GIDMax,
+		)
+	}
+
 	driver, err := directory.NewDriver(cfg)
 	if err != nil {
 		logger.Error("failed to initialize directory driver", "error", err)
