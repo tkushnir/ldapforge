@@ -257,9 +257,9 @@ func newTestServer(t *testing.T, auditBuf *bytes.Buffer) (*httptest.Server, *moc
 	return ts, drv
 }
 
-func loginAs(t *testing.T, baseURL, username, password string) ([]*http.Cookie, string) {
+func loginAs(t *testing.T, baseURL, username string) ([]*http.Cookie, string) {
 	t.Helper()
-	body, err := json.Marshal(map[string]string{"username": username, "password": password})
+	body, err := json.Marshal(map[string]string{"username": username, "password": "goodpass"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +318,7 @@ func TestAPIRBACGuardrailsAndAuditRedaction(t *testing.T) {
 	resp.Body.Close()
 
 	// 2. Operator login: field masking + blocked field + blocked group + CSRF check
-	opCookies, opCSRF := loginAs(t, ts.URL, "hrop", "goodpass")
+	opCookies, opCSRF := loginAs(t, ts.URL, "hrop")
 	aliceID := directory.EncodeDN("CN=alice,OU=Employees,DC=lab,DC=local")
 
 	// Missing CSRF on mutation must fail with 403
@@ -364,7 +364,7 @@ func TestAPIRBACGuardrailsAndAuditRedaction(t *testing.T) {
 	r.Body.Close()
 
 	// 3. Admin login: password reset redacts secret in audit log; protected delete blocked; hard delete requires exact confirm_name
-	admCookies, admCSRF := loginAs(t, ts.URL, "admin", "goodpass")
+	admCookies, admCSRF := loginAs(t, ts.URL, "admin")
 
 	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/users/"+aliceID+"/password", admCookies, admCSRF, map[string]any{
 		"password":             "TopSecretNewPass99!",
@@ -455,7 +455,7 @@ func TestAPIListPaginationBeyond200AndPOSIXFilter(t *testing.T) {
 		}
 	}
 
-	admCookies, admCSRF := loginAs(t, ts.URL, "admin", "goodpass")
+	admCookies, admCSRF := loginAs(t, ts.URL, "admin")
 
 	// Users beyond 200 must be reachable via pagination.
 	r := doReq(t, http.MethodGet, ts.URL+"/api/v1/users?page=11&page_size=25", admCookies, admCSRF, nil)
@@ -499,7 +499,7 @@ func TestAPIListPaginationBeyond200AndPOSIXFilter(t *testing.T) {
 	}
 
 	// Operator without posix visibility must not be able to leak posix status via ?posix=with.
-	opCookies, opCSRF := loginAs(t, ts.URL, "hrop", "goodpass")
+	opCookies, opCSRF := loginAs(t, ts.URL, "hrop")
 	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/users?posix=with&page_size=25", opCookies, opCSRF, nil)
 	var opRes directory.PageResult[directory.User]
 	_ = json.NewDecoder(r.Body).Decode(&opRes)

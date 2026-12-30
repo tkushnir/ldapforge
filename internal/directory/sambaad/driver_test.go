@@ -170,7 +170,7 @@ func (s *mockLDAPServer) handleModifyDN(conn net.Conn, msgID int, opBody []byte)
 		return
 	}
 	_, newRDNBytes, _ := readTLV(r)
-	_, _, _ = readTLV(r) // deleteOldRDN
+	skipTLV(r) // deleteOldRDN
 	newSup := ""
 	if r.Len() > 0 {
 		tag, supBytes, err := readTLV(r)
@@ -201,10 +201,10 @@ func (s *mockLDAPServer) handleSearch(conn net.Conn, msgID int, opBody []byte) {
 		return
 	}
 	_, scopeBytes, _ := readTLV(r)
-	_, _, _ = readTLV(r) // derefAliases
-	_, _, _ = readTLV(r) // sizeLimit
-	_, _, _ = readTLV(r) // timeLimit
-	_, _, _ = readTLV(r) // typesOnly
+	skipTLV(r) // derefAliases
+	skipTLV(r) // sizeLimit
+	skipTLV(r) // timeLimit
+	skipTLV(r) // typesOnly
 	filterTag, filterBody, _ := readTLV(r)
 	scope := decodeBERInt(scopeBytes)
 	baseDN := string(baseBytes)
@@ -300,6 +300,12 @@ func matchBERFilter(tag byte, body []byte, e mockLDAPEntry) bool {
 		return false
 	default:
 		return true
+	}
+}
+
+func skipTLV(r io.Reader) {
+	if _, _, err := readTLV(r); err != nil {
+		return
 	}
 }
 

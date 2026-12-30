@@ -669,7 +669,6 @@ func (d *Driver) SetUserFlags(ctx context.Context, dn string, flags directory.UA
 }
 
 func (d *Driver) setUserFlagsOnConn(c *directory.Conn, dn string, flags directory.UACUpdate) error {
-
 	req := ldap.NewSearchRequest(
 		dn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 10, false,
 		"(objectClass=user)",
