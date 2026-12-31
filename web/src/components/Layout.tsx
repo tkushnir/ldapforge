@@ -3,7 +3,6 @@ import { useTranslation } from 'react-i18next';
 import {
   LayoutDashboard,
   Users,
-  UserPlus,
   UsersRound,
   FolderTree,
   ShieldCheck,
@@ -23,7 +22,6 @@ export function AppLayout() {
   if (!me) return null;
 
   const isTreeMode = me.policy.ui_mode === 'tree';
-  const canCreateUser = hasCap(me.policy, 'users', 'create');
   const canReadGroups = hasCap(me.policy, 'groups', 'read');
   const canReadOUs = hasCap(me.policy, 'ous', 'read');
   const canReadRBAC = hasCap(me.policy, 'rbac', 'read');
@@ -67,13 +65,6 @@ export function AppLayout() {
             <LayoutDashboard className="h-4 w-4" />
             <span>{t('nav.dashboard')}</span>
           </NavLink>
-
-          {!isTreeMode && canCreateUser && (
-            <NavLink to="/users/new" className={navClass}>
-              <UserPlus className="h-4 w-4" />
-              <span>{t('nav.createUser')}</span>
-            </NavLink>
-          )}
 
           {isTreeMode && canReadOUs && (
             <NavLink to="/ous" className={navClass}>
