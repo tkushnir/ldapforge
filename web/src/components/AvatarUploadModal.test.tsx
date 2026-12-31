@@ -5,6 +5,7 @@ import { AvatarUploadModal } from './AvatarUploadModal';
 
 describe('AvatarUploadModal', () => {
   const origImage = globalThis.Image;
+  const origFetch = globalThis.fetch;
   const origCreateObjectURL = URL.createObjectURL;
   const origRevokeObjectURL = URL.revokeObjectURL;
 
@@ -49,6 +50,7 @@ describe('AvatarUploadModal', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.stubGlobal('Image', origImage);
+    vi.stubGlobal('fetch', origFetch);
     URL.createObjectURL = origCreateObjectURL;
     URL.revokeObjectURL = origRevokeObjectURL;
   });
@@ -105,5 +107,152 @@ describe('AvatarUploadModal', () => {
         }),
       );
     });
+  });
+
+  it('preloads existing server avatar for further cropping and preserves PNG format', async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      headers: new Headers({ 'Content-Type': 'image/png' }),
+      blob: async () => new Blob(['png-bytes'], { type: 'image/png' }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <AvatarUploadModal
+        open
+        initialImageUrl="/api/v1/users/u1/avatar?v=etag123"
+        maxSizePx={290}
+        maxBytes={102400}
+        onClose={vi.fn()}
+        onConfirm={onConfirm}
+        onRemove={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByRole('button', { name: 'Clear image' })).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v1/users/u1/avatar?v=etag123',
+      expect.objectContaining({ credentials: 'same-origin' }),
+    );
+
+    // Zoom in on the preloaded image and save re-cropped PNG.
+    await user.click(screen.getByRole('button', { name: 'Zoom in' }));
+    await user.click(screen.getByRole('button', { name: 'Save avatar' }));
+
+    await waitFor(() => {
+      expect(onConfirm).toHaveBeenCalledWith(
+        expect.objectContaining({
+          format: 'png',
+          filename: 'avatar.png',
+        }),
+      );
+    });
+  });
+
+  it('supports clearing the preloaded image, restoring it, and confirming removal', async () => {
+    const user = userEvent.setup();
+    const onRemove = vi.fn();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        headers: new Headers({ 'Content-Type': 'image/jpeg' }),
+        blob: async () => new Blob(['jpg-bytes'], { type: 'image/jpeg' }),
+      }),
+    );
+
+    render(
+      <AvatarUploadModal
+        open
+        initialImageUrl="/api/v1/users/u1/avatar?v=etag123"
+        onClose={vi.fn()}
+        onConfirm={vi.fn()}
+        onRemove={onRemove}
+      />,
+    );
+
+    // Clear current image -> dropzone and Restore/Remove controls appear.
+    await user.click(await screen.findByRole('button', { name: 'Clear image' }));
+    expect(screen.getByText(/Current image cleared/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Remove avatar' })).toBeEnabled();
+
+    // Restore current image brings the cropper and Save button back.
+    await user.click(screen.getByRole('button', { name: 'Restore current' }));
+    expect(await screen.findByRole('button', { name: 'Save avatar' })).toBeEnabled();
+
+    // Clear again and confirm removal calls onRemove.
+    await user.click(screen.getByRole('button', { name: 'Clear image' }));
+    await user.click(screen.getByRole('button', { name: 'Remove avatar' }));
+    await waitFor(() => {
+      expect(onRemove).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('clears a newly uploaded image back to empty state when no initial image exists', async () => {
+    const user = userEvent.setup();
+    render(<AvatarUploadModal open onClose={vi.fn()} onConfirm={vi.fn()} />);
+
+    const jpgFile = new File(['jpg-bytes'], 'photo.jpg', { type: 'image/jpeg' });
+    await user.upload(screen.getByTestId('avatar-file-input'), jpgFile);
+    expect(await screen.findByRole('button', { name: 'Clear image' })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Clear image' }));
+    expect(screen.queryByRole('button', { name: 'Clear image' })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Current image cleared/i)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save avatar' })).toBeDisabled();
+  });
+
+  it('preloads local blob URL without fetching or revoking parent-owned URL on close', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { rerender } = render(
+      <AvatarUploadModal
+        open
+        initialImageUrl="blob:parent-pending-avatar"
+        initialFormat="png"
+        onClose={vi.fn()}
+        onConfirm={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByRole('button', { name: 'Clear image' })).toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    rerender(
+      <AvatarUploadModal
+        open={false}
+        initialImageUrl="blob:parent-pending-avatar"
+        initialFormat="png"
+        onClose={vi.fn()}
+        onConfirm={vi.fn()}
+      />,
+    );
+
+    expect(URL.revokeObjectURL).not.toHaveBeenCalledWith('blob:parent-pending-avatar');
+  });
+
+  it('falls back to upload dropzone with an error notice if loading initial image fails', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 404,
+      }),
+    );
+
+    render(
+      <AvatarUploadModal
+        open
+        initialImageUrl="/api/v1/users/u1/avatar?v=missing"
+        onClose={vi.fn()}
+        onConfirm={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText(/Could not load the current avatar/i)).toBeInTheDocument();
+    expect(screen.getByText(/Click to choose an image/i)).toBeInTheDocument();
   });
 });

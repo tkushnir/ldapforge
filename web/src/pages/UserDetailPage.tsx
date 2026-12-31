@@ -170,6 +170,23 @@ export function UserDetailPage() {
     }, t('avatar.deleted'));
   };
 
+  const handleRemoveAvatarFromModal = async () => {
+    setAvatarError(null);
+    setAvatarBusy(true);
+    try {
+      await api.deleteUserAvatar(id);
+      await qc.invalidateQueries({ queryKey: ['user', id] });
+      await qc.invalidateQueries({ queryKey: ['users'] });
+      await qc.invalidateQueries({ queryKey: ['me'] });
+      setAvatarModalOpen(false);
+      setNotice({ kind: 'ok', text: t('avatar.deleted') });
+    } catch (e) {
+      setAvatarError(e instanceof APIError ? e.message : String(e));
+    } finally {
+      setAvatarBusy(false);
+    }
+  };
+
   const runAction = async (fn: () => Promise<void>, successText: string) => {
     setNotice(null);
     setBusy(true);
@@ -851,6 +868,7 @@ export function UserDetailPage() {
 
       <AvatarUploadModal
         open={avatarModalOpen}
+        initialImageUrl={u.has_avatar ? userAvatarUrl(u.id, u.avatar_etag) : null}
         maxSizePx={me.directory.avatar?.max_size_px ?? 290}
         maxBytes={me.directory.avatar?.max_bytes ?? 102400}
         busy={avatarBusy}
@@ -860,6 +878,7 @@ export function UserDetailPage() {
           setAvatarModalOpen(false);
         }}
         onConfirm={handleUploadAvatar}
+        onRemove={u.has_avatar ? handleRemoveAvatarFromModal : undefined}
       />
     </div>
   );

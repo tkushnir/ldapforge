@@ -1,6 +1,18 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Upload, X, ZoomIn, ZoomOut, RotateCcw, RotateCw, RefreshCw, AlertCircle, Image as ImageIcon } from 'lucide-react';
+import {
+  Upload,
+  X,
+  ZoomIn,
+  ZoomOut,
+  RotateCcw,
+  RotateCw,
+  RefreshCw,
+  AlertCircle,
+  Image as ImageIcon,
+  Trash2,
+  Loader2,
+} from 'lucide-react';
 
 export interface CroppedAvatarResult {
   blob: Blob;
@@ -11,12 +23,15 @@ export interface CroppedAvatarResult {
 
 interface Props {
   open: boolean;
+  initialImageUrl?: string | null;
+  initialFormat?: 'jpeg' | 'png';
   maxSizePx?: number;
   maxBytes?: number;
   busy?: boolean;
   error?: string | null;
   onClose: () => void;
   onConfirm: (result: CroppedAvatarResult) => Promise<void> | void;
+  onRemove?: () => Promise<void> | void;
 }
 
 const VIEWPORT = 280;
@@ -25,6 +40,18 @@ const MAX_ZOOM = 4;
 
 function clamp(v: number, minVal: number, maxVal: number): number {
   return Math.max(minVal, Math.min(maxVal, v));
+}
+
+function detectFormatFromMime(mime: string, fallback: 'jpeg' | 'png' = 'jpeg'): 'jpeg' | 'png' {
+  const ct = mime.toLowerCase();
+  if (ct.includes('png') || ct.includes('webp')) return 'png';
+  if (ct.includes('jpeg') || ct.includes('jpg')) return 'jpeg';
+  return fallback;
+}
+
+function detectFormatFromDataUrl(url: string, fallback: 'jpeg' | 'png' = 'jpeg'): 'jpeg' | 'png' {
+  const m = /^data:([^;,]+)/i.exec(url);
+  return m ? detectFormatFromMime(m[1], fallback) : fallback;
 }
 
 function getEffectiveDims(img: HTMLImageElement, rotation: number): { effW: number; effH: number } {
@@ -84,16 +111,30 @@ function renderToCanvas(
 
 export function AvatarUploadModal({
   open,
+  initialImageUrl = null,
+  initialFormat,
   maxSizePx = 290,
   maxBytes = 102400,
   busy = false,
   error = null,
   onClose,
   onConfirm,
+  onRemove,
 }: Props) {
   const { t } = useTranslation();
+  const tRef = useRef(t);
+  tRef.current = t;
+
   const fileInputRef = useRef<HTMLInputElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const ownedObjectUrlRef = useRef<string | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const loadSeqRef = useRef(0);
+  const initialImageUrlRef = useRef(initialImageUrl);
+  const initialFormatRef = useRef(initialFormat);
+  initialImageUrlRef.current = initialImageUrl;
+  initialFormatRef.current = initialFormat;
+
   const dragStateRef = useRef<{ active: boolean; startX: number; startY: number; origX: number; origY: number }>({
     active: false,
     startX: 0,
@@ -102,8 +143,9 @@ export function AvatarUploadModal({
     origY: 0,
   });
 
-  const [sourceUrl, setSourceUrl] = useState<string | null>(null);
   const [loadedImg, setLoadedImg] = useState<HTMLImageElement | null>(null);
+  const [loadingInitial, setLoadingInitial] = useState(false);
+  const [clearedExisting, setClearedExisting] = useState(false);
   const [format, setFormat] = useState<'jpeg' | 'png'>('jpeg');
   const [zoom, setZoom] = useState(1);
   const [rotation, setRotation] = useState(0);
@@ -111,12 +153,21 @@ export function AvatarUploadModal({
   const [localError, setLocalError] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
 
+  const replaceOwnedUrl = useCallback((nextUrl: string | null) => {
+    if (ownedObjectUrlRef.current) {
+      URL.revokeObjectURL(ownedObjectUrlRef.current);
+    }
+    ownedObjectUrlRef.current = nextUrl;
+  }, []);
+
   const resetEditor = useCallback(() => {
-    setSourceUrl((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return null;
-    });
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    loadSeqRef.current += 1;
+    replaceOwnedUrl(null);
     setLoadedImg(null);
+    setLoadingInitial(false);
+    setClearedExisting(false);
     setFormat('jpeg');
     setZoom(1);
     setRotation(0);
@@ -126,19 +177,101 @@ export function AvatarUploadModal({
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
-  }, []);
+  }, [replaceOwnedUrl]);
+
+  const loadInitialImage = useCallback(
+    async (url: string, fallbackFormat?: 'jpeg' | 'png') => {
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      const seq = ++loadSeqRef.current;
+
+      setLoadingInitial(true);
+      setLocalError(null);
+      setClearedExisting(false);
+
+      const loadIntoCanvas = (src: string, fmt: 'jpeg' | 'png', ownsUrl: boolean) => {
+        const img = new Image();
+        img.onload = () => {
+          if (loadSeqRef.current !== seq) {
+            if (ownsUrl) URL.revokeObjectURL(src);
+            return;
+          }
+          replaceOwnedUrl(ownsUrl ? src : null);
+          setLoadedImg(img);
+          setFormat(fmt);
+          setZoom(1);
+          setRotation(0);
+          setOffset({ x: 0, y: 0 });
+          setLoadingInitial(false);
+        };
+        img.onerror = () => {
+          if (ownsUrl) URL.revokeObjectURL(src);
+          if (loadSeqRef.current !== seq) return;
+          setLocalError(tRef.current('avatar.loadCurrentError'));
+          setLoadingInitial(false);
+        };
+        img.src = src;
+      };
+
+      if (url.startsWith('blob:') || url.startsWith('data:')) {
+        const detected = url.startsWith('data:')
+          ? detectFormatFromDataUrl(url, fallbackFormat ?? 'jpeg')
+          : (fallbackFormat ?? 'jpeg');
+        loadIntoCanvas(url, detected, false);
+        return;
+      }
+
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      try {
+        const resp = await fetch(url, {
+          credentials: 'same-origin',
+          signal: controller.signal,
+        });
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+        const blob = await resp.blob();
+        if (controller.signal.aborted || loadSeqRef.current !== seq) return;
+        const mime = resp.headers.get('content-type') || blob.type || '';
+        const detected = detectFormatFromMime(mime, fallbackFormat ?? 'jpeg');
+        const objUrl = URL.createObjectURL(blob);
+        loadIntoCanvas(objUrl, detected, true);
+      } catch (e) {
+        if (controller.signal.aborted || loadSeqRef.current !== seq) return;
+        if (e instanceof DOMException && e.name === 'AbortError') return;
+        setLocalError(tRef.current('avatar.loadCurrentError'));
+        setLoadingInitial(false);
+      }
+    },
+    [replaceOwnedUrl],
+  );
 
   useEffect(() => {
     if (!open) {
       resetEditor();
+      return;
     }
-  }, [open, resetEditor]);
+    const url = initialImageUrlRef.current;
+    if (url) {
+      void loadInitialImage(url, initialFormatRef.current);
+    }
+    return () => {
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
+  }, [open, resetEditor, loadInitialImage]);
 
   useEffect(() => {
     return () => {
-      if (sourceUrl) URL.revokeObjectURL(sourceUrl);
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      if (ownedObjectUrlRef.current) {
+        URL.revokeObjectURL(ownedObjectUrlRef.current);
+        ownedObjectUrlRef.current = null;
+      }
     };
-  }, [sourceUrl]);
+  }, []);
 
   useEffect(() => {
     if (!loadedImg || !canvasRef.current) return;
@@ -158,14 +291,21 @@ export function AvatarUploadModal({
       return;
     }
 
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    const seq = ++loadSeqRef.current;
+
     const objUrl = URL.createObjectURL(file);
     const img = new Image();
     img.onload = () => {
-      setSourceUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return objUrl;
-      });
+      if (loadSeqRef.current !== seq) {
+        URL.revokeObjectURL(objUrl);
+        return;
+      }
+      replaceOwnedUrl(objUrl);
       setLoadedImg(img);
+      setClearedExisting(false);
+      setLoadingInitial(false);
       setFormat(file.type === 'image/png' || file.type === 'image/webp' ? 'png' : 'jpeg');
       setZoom(1);
       setRotation(0);
@@ -173,6 +313,7 @@ export function AvatarUploadModal({
     };
     img.onerror = () => {
       URL.revokeObjectURL(objUrl);
+      if (loadSeqRef.current !== seq) return;
       setLocalError(t('avatar.loadError'));
     };
     img.src = objUrl;
@@ -180,6 +321,7 @@ export function AvatarUploadModal({
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (file) loadFile(file);
   };
 
@@ -187,6 +329,28 @@ export function AvatarUploadModal({
     e.preventDefault();
     const file = e.dataTransfer.files?.[0];
     if (file) loadFile(file);
+  };
+
+  const handleClearImage = () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    loadSeqRef.current += 1;
+    replaceOwnedUrl(null);
+    setLoadedImg(null);
+    setLoadingInitial(false);
+    setZoom(1);
+    setRotation(0);
+    setOffset({ x: 0, y: 0 });
+    setLocalError(null);
+    setClearedExisting(Boolean(initialImageUrl));
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  };
+
+  const handleRestoreCurrent = () => {
+    if (!initialImageUrl) return;
+    void loadInitialImage(initialImageUrl, initialFormat);
   };
 
   const applyZoom = (nextZoom: number) => {
@@ -269,6 +433,19 @@ export function AvatarUploadModal({
     }
   };
 
+  const handleRemove = async () => {
+    if (!onRemove) return;
+    setLocalError(null);
+    setExporting(true);
+    try {
+      await onRemove();
+    } catch (e) {
+      setLocalError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setExporting(false);
+    }
+  };
+
   const maxKB = Math.round(maxBytes / 1024);
   const shownError = localError || error;
   const isWorking = busy || exporting;
@@ -307,29 +484,56 @@ export function AvatarUploadModal({
           data-testid="avatar-file-input"
         />
 
-        {!loadedImg ? (
+        {loadingInitial ? (
           <div
-            onDragOver={(e) => e.preventDefault()}
-            onDrop={handleDrop}
-            onClick={() => fileInputRef.current?.click()}
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                fileInputRef.current?.click();
-              }
-            }}
-            className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 px-6 py-12 text-center transition-colors hover:border-indigo-400 hover:bg-indigo-50/40"
+            className="flex flex-col items-center justify-center rounded-xl border border-slate-200 bg-slate-50 px-6 text-center"
+            style={{ height: VIEWPORT }}
           >
-            <Upload className="mb-3 h-8 w-8 text-indigo-500" />
-            <p className="text-sm font-medium text-slate-800">{t('avatar.dropHint')}</p>
-            <p className="mt-1 text-xs text-slate-500">
-              {t('avatar.limitsHint', { px: maxSizePx, kb: maxKB })}
-            </p>
+            <Loader2 className="mb-2 h-7 w-7 animate-spin text-indigo-600" />
+            <p className="text-sm text-slate-600">{t('avatar.loadingCurrent')}</p>
+          </div>
+        ) : !loadedImg ? (
+          <div className="space-y-3">
+            {clearedExisting && initialImageUrl && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                <span>{onRemove ? t('avatar.clearedNotice') : t('avatar.clearedSelectNotice')}</span>
+                <button
+                  type="button"
+                  disabled={isWorking}
+                  onClick={handleRestoreCurrent}
+                  className="shrink-0 font-semibold text-amber-900 underline hover:text-amber-700 disabled:opacity-50"
+                >
+                  {t('avatar.restoreCurrent')}
+                </button>
+              </div>
+            )}
+            <div
+              onDragOver={(e) => e.preventDefault()}
+              onDrop={handleDrop}
+              onClick={() => fileInputRef.current?.click()}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  fileInputRef.current?.click();
+                }
+              }}
+              className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 px-6 py-12 text-center transition-colors hover:border-indigo-400 hover:bg-indigo-50/40"
+            >
+              <Upload className="mb-3 h-8 w-8 text-indigo-500" />
+              <p className="text-sm font-medium text-slate-800">{t('avatar.dropHint')}</p>
+              <p className="mt-1 text-xs text-slate-500">
+                {t('avatar.limitsHint', { px: maxSizePx, kb: maxKB })}
+              </p>
+            </div>
           </div>
         ) : (
-          <div className="space-y-4">
+          <div
+            className="space-y-4"
+            onDragOver={(e) => e.preventDefault()}
+            onDrop={handleDrop}
+          >
             <div className="flex flex-col items-center gap-2">
               <div
                 className="relative overflow-hidden rounded-xl border border-slate-300 shadow-inner"
@@ -465,23 +669,49 @@ export function AvatarUploadModal({
           </div>
         )}
 
-        <div className="mt-5 flex justify-end gap-2">
-          <button
-            type="button"
-            disabled={isWorking}
-            onClick={onClose}
-            className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-          >
-            {t('app.cancel')}
-          </button>
-          <button
-            type="button"
-            disabled={!loadedImg || isWorking}
-            onClick={handleApply}
-            className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            {isWorking ? t('avatar.saving') : t('avatar.apply')}
-          </button>
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            {loadedImg && !loadingInitial && (
+              <button
+                type="button"
+                disabled={isWorking}
+                onClick={handleClearImage}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-white px-3 py-2 text-sm font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+              >
+                <Trash2 className="h-4 w-4" />
+                <span>{t('avatar.clearImage')}</span>
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={isWorking}
+              onClick={onClose}
+              className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              {t('app.cancel')}
+            </button>
+            {!loadedImg && clearedExisting && onRemove ? (
+              <button
+                type="button"
+                disabled={isWorking}
+                onClick={handleRemove}
+                className="rounded-lg bg-rose-600 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {isWorking ? t('avatar.removing') : t('avatar.removeConfirm')}
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={!loadedImg || isWorking}
+                onClick={handleApply}
+                className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {isWorking ? t('avatar.saving') : t('avatar.apply')}
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>

@@ -593,6 +593,8 @@ export function CreateUserPage() {
 
       <AvatarUploadModal
         open={avatarModalOpen}
+        initialImageUrl={pendingAvatar?.previewUrl ?? null}
+        initialFormat={pendingAvatar?.format}
         maxSizePx={me.directory.avatar?.max_size_px ?? 290}
         maxBytes={me.directory.avatar?.max_bytes ?? 102400}
         onClose={() => setAvatarModalOpen(false)}
@@ -600,6 +602,14 @@ export function CreateUserPage() {
           setPendingAvatar(res);
           setAvatarModalOpen(false);
         }}
+        onRemove={
+          pendingAvatar
+            ? () => {
+                setPendingAvatar(null);
+                setAvatarModalOpen(false);
+              }
+            : undefined
+        }
       />
     </div>
   );
