@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
+### Added
+- **User Avatars with Interactive Crop & Resize:**
+  - Zero-dependency HTML5 Canvas crop/zoom/rotate modal (`AvatarUploadModal`) supporting **JPEG** and **transparent PNG** output (with automatic format detection and checkerboard transparency preview).
+  - Pure-Go server-side image processing (`internal/directory/avatar.go`) stripping EXIF/metadata, enforcing decompression-bomb limits, preserving PNG alpha transparency with premultiplied-alpha downscaling, and adaptively fitting output within configured size limits.
+  - Configurable `avatar.max_size_px` / `AVATAR_MAX_SIZE_PX` (default `290`, range `32..1024`, supporting e.g. `448` or `512` px) and `avatar.max_bytes` / `AVATAR_MAX_BYTES` (default `102400` = 100 KiB for Samba AD `thumbnailPhoto`, range `8192..2097152`), wired into Helm (`config.avatar.*`), Docker Compose, `/api/v1/me`, and `docs/CONFIGURATION.md`.
+  - Directory driver support for `thumbnailPhoto` (Samba AD) and `jpegPhoto` (OpenLDAP) with lightweight DN-only presence lookups in `ListUsers`, plus `GET/PUT/DELETE /api/v1/users/{id}/avatar` and `GET /api/v1/me/avatar` with `ETag`/`304 Not Modified`, RBAC field checks, protected-object guardrails, and CSP `img-src 'self' data: blob:`.
+  - Reusable `UserAvatar` component with initials fallback integrated across User Detail (upload/change/remove), Users list, Create User, and the topbar profile header.
+- **Organization vs Built-in/System Scope Filters & Clickable Dashboard Cards:**
+  - Automatic Samba AD built-in/system object classification (`isCriticalSystemObject`, built-in `groupType`, system containers `CN=Builtin`/`CN=System`/`OU=Domain Controllers`, well-known RID `< 1000`, `DnsAdmins`/`DnsUpdateProxy`, and `dns-<dc>` service accounts) while keeping ordinary organization users and groups (including those in `CN=Users`) in the organization scope.
+  - `scope` query parameter (`organization` / `all` / `system`) on `GET /api/v1/users` and `GET /api/v1/groups`, defaulting in the UI to **Organization** objects on Users, Groups, and Dashboard summary counts with URL-synced filter state, optional OpenLDAP group-kind filter, and `Built-in` badges.
+  - Clickable Dashboard stat cards linking directly to filtered views (`/users`, `/users?status=enabled`, `/users?status=disabled`, `/users?status=locked`, `/groups`).
+- **Role Builder UX & Testing Expansion:**
+  - Third **`Helm values.yaml`** export tab (`helm_values_yaml` / `rolesYAML: |` block) in RBAC API and Role Builder plus a stateless deployment guide notice after successful server validation.
+  - Frontend test suite using **Vitest 5 + React Testing Library** (13 test suites / 33 tests) integrated into Woodpecker CI (`web check & build`) and `Makefile` (`test-web`).
+  - Expanded Go unit and live integration test suites across `cmd/ldapforge`, `web`, `internal/audit`, `internal/metrics`, `internal/rbac`, `internal/auth` (in-process RSA-2048 OIDC IdP), `internal/config`, `internal/api`, `internal/directory`, `sambaad`, and `openldap` (lifting overall Go coverage from 33.6% to 75.5%).
+
+### Changed
+- Renamed Dashboard stat card labels to **Total Users** / **Active** (**Пользователей всего** / **Активных**) and the sidebar mode badge from **Full Tree Mode** / **Полное дерево** to **Directory Mode** / **Режим каталога**.
+- Updated `docs/SPEC.md` to reflect implemented capabilities through `v0.3.0`.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added
@@ -51,7 +73,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - English (`EN`) and Russian (`RU`) i18n dictionaries.
 - Multi-stage cross-compiling `Dockerfile` (`gcr.io/distroless/static-debian12:nonroot`, `linux/amd64` + `linux/arm64`), Kubernetes Helm chart (`deploy/helm/ldapforge`), standalone Docker Compose example, deterministic dev/integration test bench (`deploy/dev/`), and Woodpecker CI pipeline (`.woodpecker/build.yaml`).
 
-[Unreleased]: https://github.com/tkushnir/ldapforge/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/tkushnir/ldapforge/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/tkushnir/ldapforge/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/tkushnir/ldapforge/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/tkushnir/ldapforge/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/tkushnir/ldapforge/compare/v0.1.0...v0.1.1
