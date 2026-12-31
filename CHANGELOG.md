@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-31
+
+### Changed
+- Removed the redundant **New User** (`/users/new`) link from the left sidebar navigation (`AppLayout`) in `operator` mode; user creation remains accessible via the **Dashboard** and **Users** page action buttons.
+
 ## [0.4.0] - 2026-12-31
 
 ### Added
@@ -85,7 +90,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - English (`EN`) and Russian (`RU`) i18n dictionaries.
 - Multi-stage cross-compiling `Dockerfile` (`gcr.io/distroless/static-debian12:nonroot`, `linux/amd64` + `linux/arm64`), Kubernetes Helm chart (`deploy/helm/ldapforge`), standalone Docker Compose example, deterministic dev/integration test bench (`deploy/dev/`), and Woodpecker CI pipeline (`.woodpecker/build.yaml`).
 
-[Unreleased]: https://github.com/tkushnir/ldapforge/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/tkushnir/ldapforge/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/tkushnir/ldapforge/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/tkushnir/ldapforge/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/tkushnir/ldapforge/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/tkushnir/ldapforge/compare/v0.1.2...v0.2.0
