@@ -213,6 +213,9 @@ func (s *mockLDAPServer) handleModifyDN(conn net.Conn, msgID int, opBody []byte)
 	if e, ok := s.entries[strings.ToLower(oldDN)]; ok {
 		delete(s.entries, strings.ToLower(oldDN))
 		e.DN = newDN
+		if strings.HasPrefix(strings.ToUpper(string(newRDNBytes)), "CN=") {
+			e.Attrs["cn"] = []string{directory.UnescapeFirstRDNValue(newDN)}
+		}
 		s.entries[strings.ToLower(newDN)] = e
 	}
 	s.mu.Unlock()
@@ -497,7 +500,15 @@ func newMockDriver(t *testing.T, urls []string, failoverMode string) *Driver {
 		t.Fatalf("NewConnManager: %v", err)
 	}
 	guard := directory.NewGuardrails(cfg.LDAP.BaseDN, cfg.LDAP.BindDN, cfg.Guardrails.ProtectedObjects)
-	return &Driver{cfg: cfg, cm: cm, guard: guard}
+	drv, err := New(cfg, cm, guard)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	d, ok := drv.(*Driver)
+	if !ok {
+		t.Fatalf("unexpected driver type %T", drv)
+	}
+	return d
 }
 
 func TestSingleConnectionReadYourOwnWritesAndNISDomain(t *testing.T) {
@@ -993,5 +1004,140 @@ func TestSambaADAuthListingsOUTreeAndGuardrails(t *testing.T) {
 	}
 	if got := describeADObjectKind([]string{"top"}); got != "object" {
 		t.Errorf("expected object, got %q", got)
+	}
+}
+
+func TestSambaADProfileFieldsAndTelegramSchema(t *testing.T) {
+	dc := newMockLDAPServer(t)
+	ctx := t.Context()
+
+	// 1. Without telegram in schema: mobile/company/l work, non-empty telegram returns ErrUnsupported.
+	dc.mu.Lock()
+	dc.entries[""] = mockLDAPEntry{
+		DN: "",
+		Attrs: map[string][]string{
+			"subschemaSubentry":   {"CN=Aggregate,CN=Schema,CN=Configuration,DC=lab,DC=local"},
+			"schemaNamingContext": {"CN=Schema,CN=Configuration,DC=lab,DC=local"},
+		},
+	}
+	dc.entries[strings.ToLower("CN=Aggregate,CN=Schema,CN=Configuration,DC=lab,DC=local")] = mockLDAPEntry{
+		DN: "CN=Aggregate,CN=Schema,CN=Configuration,DC=lab,DC=local",
+		Attrs: map[string][]string{
+			"objectClass":    {"top", "subSchema"},
+			"attributeTypes": {`( 0.9.2342.19200300.100.1.41 NAME 'mobile' SYNTAX '1.3.6.1.4.1.1466.115.121.1.15' )`},
+			"objectClasses":  {`( 1.2.840.113556.1.5.9 NAME 'user' SUP organizationalPerson STRUCTURAL MAY ( mobile $ company $ l ) )`},
+		},
+	}
+	dc.mu.Unlock()
+
+	drv := newMockDriver(t, []string{dc.URL()}, config.FailoverModePriority)
+	drv.RefreshSchema(ctx)
+	if drv.Capabilities().SupportsTelegram || !drv.Capabilities().SupportsMiddleName {
+		t.Fatalf("unexpected capabilities: %+v", drv.Capabilities())
+	}
+
+	u, err := drv.CreateUser(ctx, directory.CreateUserInput{
+		Username:    "profile1",
+		Name:        "Profile One CN",
+		DisplayName: "Profile One",
+		MiddleName:  "Ivanovich",
+		Mobile:      "+1-555-0100",
+		Company:     "Acme Corp",
+		Locality:    "Berlin",
+		POSIX:       &directory.POSIXUser{Gecos: "Profile One"},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser without telegram failed: %v", err)
+	}
+	if u.CN != "Profile One CN" || u.MiddleName != "Ivanovich" || u.Mobile != "+1-555-0100" || u.Company != "Acme Corp" || u.Locality != "Berlin" || u.POSIX == nil || u.POSIX.Gecos != "Profile One" {
+		t.Fatalf("expected cn/middleName/mobile/company/l/gecos persisted, got %+v", u)
+	}
+
+	// Non-ASCII gecos must be rejected before writing to LDAP.
+	if _, err := drv.UpdateUser(ctx, u.DN, directory.UpdateUserInput{
+		POSIX: &directory.POSIXUser{Gecos: "Иван Иванов"},
+	}); err == nil {
+		t.Fatal("expected error for non-ASCII gecos")
+	}
+
+	// Renaming CN (name) performs ModifyDN and returns updated DN/ID/CN.
+	renamedCN := "Profile One Renamed"
+	renamedUser, err := drv.UpdateUser(ctx, u.DN, directory.UpdateUserInput{Name: &renamedCN})
+	if err != nil {
+		t.Fatalf("UpdateUser(name rename) failed: %v", err)
+	}
+	if renamedUser.CN != renamedCN || renamedUser.DN == u.DN {
+		t.Fatalf("expected renamed DN and CN=%q, got %+v", renamedCN, renamedUser)
+	}
+	u = renamedUser
+
+	// Protected object cannot have CN renamed.
+	dc.mu.Lock()
+	dc.entries[strings.ToLower("CN=Administrator,CN=Users,DC=lab,DC=local")] = mockLDAPEntry{
+		DN: "CN=Administrator,CN=Users,DC=lab,DC=local",
+		Attrs: map[string][]string{
+			"objectClass":    {"top", "person", "organizationalPerson", "user"},
+			"cn":             {"Administrator"},
+			"sAMAccountName": {"Administrator"},
+		},
+	}
+	dc.mu.Unlock()
+	if _, err := drv.UpdateUser(ctx, "CN=Administrator,CN=Users,DC=lab,DC=local", directory.UpdateUserInput{CN: &renamedCN}); !errors.Is(err, directory.ErrProtectedObject) {
+		t.Fatalf("expected ErrProtectedObject renaming Administrator CN, got %v", err)
+	}
+
+	if _, err := drv.CreateUser(ctx, directory.CreateUserInput{
+		Username: "profile_tg_err",
+		Telegram: "@unsupported",
+	}); !errors.Is(err, directory.ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported writing telegram when absent from schema, got %v", err)
+	}
+
+	tgVal := "@unsupported"
+	if _, err := drv.UpdateUser(ctx, u.DN, directory.UpdateUserInput{Telegram: &tgVal}); !errors.Is(err, directory.ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported updating telegram when absent from schema, got %v", err)
+	}
+	// Empty telegram update when absent from schema is a safe no-op.
+	emptyVal := ""
+	if _, err := drv.UpdateUser(ctx, u.DN, directory.UpdateUserInput{Telegram: &emptyVal}); err != nil {
+		t.Fatalf("expected empty telegram update to be ignored when unsupported, got %v", err)
+	}
+
+	// 2. With telegram added to AD subschemaSubentry: SupportsTelegram=true and writes succeed.
+	dc.mu.Lock()
+	dc.entries[strings.ToLower("CN=Aggregate,CN=Schema,CN=Configuration,DC=lab,DC=local")] = mockLDAPEntry{
+		DN: "CN=Aggregate,CN=Schema,CN=Configuration,DC=lab,DC=local",
+		Attrs: map[string][]string{
+			"objectClass": {"top", "subSchema"},
+			"attributeTypes": {
+				`( 0.9.2342.19200300.100.1.41 NAME 'mobile' SYNTAX '1.3.6.1.4.1.1466.115.121.1.15' )`,
+				`( 1.3.6.1.4.1.99999.1.1 NAME 'telegram' SYNTAX '1.3.6.1.4.1.1466.115.121.1.15' SINGLE-VALUE )`,
+			},
+			"objectClasses": {
+				`( 1.2.840.113556.1.5.9 NAME 'user' SUP organizationalPerson STRUCTURAL MAY ( mobile $ company $ l $ telegram ) )`,
+			},
+		},
+	}
+	dc.mu.Unlock()
+
+	drv2 := newMockDriver(t, []string{dc.URL()}, config.FailoverModePriority)
+	drv2.RefreshSchema(ctx)
+	if !drv2.Capabilities().SupportsTelegram {
+		t.Fatal("expected SupportsTelegram=true when telegram is present in AD schema")
+	}
+
+	u2, err := drv2.CreateUser(ctx, directory.CreateUserInput{
+		Username:    "profile2",
+		DisplayName: "Profile Two",
+		Mobile:      "+1-555-0200",
+		Company:     "Acme Corp",
+		Locality:    "Munich",
+		Telegram:    "@profile2",
+	})
+	if err != nil {
+		t.Fatalf("CreateUser with telegram failed: %v", err)
+	}
+	if u2.Mobile != "+1-555-0200" || u2.Company != "Acme Corp" || u2.Locality != "Munich" || u2.Telegram != "@profile2" {
+		t.Fatalf("expected all profile fields including telegram, got %+v", u2)
 	}
 }

@@ -38,6 +38,8 @@ export interface Capabilities {
   supports_ou_tree: boolean;
   supports_archive_ou: boolean;
   supports_avatar?: boolean;
+  supports_telegram?: boolean;
+  supports_middle_name?: boolean;
 }
 
 export interface MeResponse {
@@ -85,6 +87,7 @@ export interface POSIXUser {
   home_directory?: string;
   login_shell?: string;
   gecos?: string;
+  clear_gecos?: boolean;
   nis_domain?: string;
 }
 
@@ -111,12 +114,16 @@ export interface User {
   cn: string;
   display_name: string;
   given_name: string;
+  middle_name?: string;
   sn: string;
   mail: string;
   telephone_number: string;
+  mobile?: string;
   title: string;
   department: string;
   company: string;
+  l?: string;
+  telegram?: string;
   description: string;
   ou: string;
   enabled: boolean;

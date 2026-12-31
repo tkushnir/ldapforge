@@ -931,3 +931,113 @@ func TestAPIWriteDirErrorMappingAndSPARouting(t *testing.T) {
 		t.Fatalf("expected JSON 404 for unknown /api/ path, got code=%d body=%q", recAPI404.Code, recAPI404.Body.String())
 	}
 }
+
+func TestAPIProfileFieldsAndTelegramRBAC(t *testing.T) {
+	var auditBuf bytes.Buffer
+	ts, drv := newTestServer(t, &auditBuf)
+	drv.supportsTelegram = true
+
+	admCookies, admCSRF := loginAs(t, ts.URL, "admin")
+	opCookies, opCSRF := loginAs(t, ts.URL, "hrop")
+
+	// /api/v1/me refreshes schema and exposes supports_telegram.
+	r := doReq(t, http.MethodGet, ts.URL+"/api/v1/me", admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/me failed: %d", r.StatusCode)
+	}
+	var meResp struct {
+		Capabilities struct {
+			SupportsTelegram bool `json:"supports_telegram"`
+		} `json:"capabilities"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&meResp)
+	r.Body.Close()
+	if !drv.schemaRefreshed || !meResp.Capabilities.SupportsTelegram {
+		t.Fatalf("expected schema refreshed and supports_telegram=true, got refreshed=%v caps=%+v", drv.schemaRefreshed, meResp.Capabilities)
+	}
+
+	// Admin creates user with name (cn), middle_name, mobile, company, l, telegram, gecos.
+	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/users", admCookies, admCSRF, map[string]any{
+		"username":     "contactuser",
+		"name":         "Contact User CN",
+		"display_name": "Contact User",
+		"middle_name":  "Sergeevich",
+		"mobile":       "+1-555-7777",
+		"company":      "Acme",
+		"l":            "Berlin",
+		"telegram":     "@contactuser",
+		"posix":        map[string]any{"gecos": "Contact User"},
+		"target_ou":    "OU=Employees,DC=lab,DC=local",
+	})
+	if r.StatusCode != http.StatusCreated {
+		raw, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		t.Fatalf("expected 201 creating user, got %d: %s", r.StatusCode, string(raw))
+	}
+	var created directory.User
+	_ = json.NewDecoder(r.Body).Decode(&created)
+	r.Body.Close()
+	if created.CN != "Contact User CN" || created.MiddleName != "Sergeevich" || created.Mobile != "+1-555-7777" || created.Company != "Acme" || created.Locality != "Berlin" || created.Telegram != "@contactuser" || created.POSIX == nil || created.POSIX.Gecos != "Contact User" {
+		t.Fatalf("unexpected created user fields: %+v", created)
+	}
+
+	// Empty cn and non-ASCII gecos return 400 Bad Request.
+	r = doReq(t, http.MethodPatch, ts.URL+"/api/v1/users/"+created.ID, admCookies, admCSRF, map[string]any{"cn": "   "})
+	r.Body.Close()
+	if r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty cn, got %d", r.StatusCode)
+	}
+	r = doReq(t, http.MethodPatch, ts.URL+"/api/v1/users/"+created.ID, admCookies, admCSRF, map[string]any{"posix": map[string]any{"gecos": "Кириллица"}})
+	r.Body.Close()
+	if r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-ASCII gecos, got %d", r.StatusCode)
+	}
+
+	// Admin updates name (cn rename), middle_name, mobile, company, l, telegram, clear_gecos.
+	r = doReq(t, http.MethodPatch, ts.URL+"/api/v1/users/"+created.ID, admCookies, admCSRF, map[string]any{
+		"name":        "Contact User Renamed",
+		"middle_name": "Petrovich",
+		"mobile":      "+1-555-8888",
+		"company":     "Acme Inc",
+		"l":           "Munich",
+		"telegram":    "@contact_new",
+		"posix":       map[string]any{"clear_gecos": true},
+	})
+	if r.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		t.Fatalf("expected 200 updating profile fields, got %d: %s", r.StatusCode, string(raw))
+	}
+	var updated directory.User
+	_ = json.NewDecoder(r.Body).Decode(&updated)
+	r.Body.Close()
+	if updated.CN != "Contact User Renamed" || updated.ID == created.ID || updated.MiddleName != "Petrovich" || updated.Mobile != "+1-555-8888" || updated.Company != "Acme Inc" || updated.Locality != "Munich" || updated.Telegram != "@contact_new" || updated.POSIX == nil || updated.POSIX.Gecos != "" {
+		t.Fatalf("unexpected updated user fields: %+v", updated)
+	}
+
+	// HR operator whose role only lists displayName/mail/department must see masked cn/middleName/mobile/company/l/telegram and get 403 editing them.
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/users/"+updated.ID, opCookies, opCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 GET user as hrop, got %d", r.StatusCode)
+	}
+	var masked directory.User
+	_ = json.NewDecoder(r.Body).Decode(&masked)
+	r.Body.Close()
+	if masked.CN != "" || masked.MiddleName != "" || masked.Mobile != "" || masked.Company != "" || masked.Locality != "" || masked.Telegram != "" {
+		t.Fatalf("expected restricted fields masked for hrop, got %+v", masked)
+	}
+
+	for _, body := range []map[string]any{
+		{"cn": "Blocked Name"},
+		{"middle_name": "Blocked"},
+		{"mobile": "+1-000"},
+		{"l": "Paris"},
+		{"telegram": "@blocked"},
+	} {
+		r = doReq(t, http.MethodPatch, ts.URL+"/api/v1/users/"+updated.ID, opCookies, opCSRF, body)
+		r.Body.Close()
+		if r.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 editing restricted field %v as hrop, got %d", body, r.StatusCode)
+		}
+	}
+}

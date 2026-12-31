@@ -840,3 +840,142 @@ func TestOpenLDAPOUTreeAndUPGMode(t *testing.T) {
 		t.Fatalf("DeleteOU: %v", err)
 	}
 }
+
+func TestOpenLDAPProfileFieldsAndTelegramAuxClass(t *testing.T) {
+	dc := newMockOpenLDAPServer(t)
+	dc.seed("dc=lab,dc=local", map[string][]string{"objectClass": {"top", "domain"}, "dc": {"lab"}})
+	dc.seed("ou=users,dc=lab,dc=local", map[string][]string{"objectClass": {"top", "organizationalUnit"}, "ou": {"users"}})
+	dc.seed("", map[string][]string{"subschemaSubentry": {"cn=Subschema"}})
+	dc.seed("cn=Subschema", map[string][]string{
+		"objectClass": {"top", "subschema"},
+		"attributeTypes": {
+			`( 0.9.2342.19200300.100.1.41 NAME 'mobile' SYNTAX 1.3.6.1.4.1.1466.115.121.1.50 )`,
+			`( 2.5.4.7 NAME 'l' SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 )`,
+		},
+		"objectClasses": {
+			`( 2.5.6.0 NAME 'top' ABSTRACT MUST objectClass )`,
+			`( 2.16.840.1.113730.3.2.2 NAME 'inetOrgPerson' SUP top STRUCTURAL MUST ( cn $ sn ) MAY ( uid $ mail $ mobile $ o $ l ) )`,
+		},
+	})
+
+	ctx := t.Context()
+	drv := newMockOpenLDAPDriver(t, []string{dc.URL()}, config.FailoverModePriority)
+	drv.RefreshSchema(ctx)
+	if drv.Capabilities().SupportsTelegram || drv.Capabilities().SupportsMiddleName {
+		t.Fatalf("expected SupportsTelegram=false and SupportsMiddleName=false on stock OpenLDAP schema, got %+v", drv.Capabilities())
+	}
+
+	u, err := drv.CreateUser(ctx, directory.CreateUserInput{
+		Username:          "jdoe",
+		CN:                "John Doe",
+		Mobile:            "+49-170-1234567",
+		Company:           "OpenLab",
+		Locality:          "Hamburg",
+		AutoAllocatePOSIX: true,
+		POSIX:             &directory.POSIXUser{Gecos: "John Doe"},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser failed: %v", err)
+	}
+	if u.CN != "John Doe" || u.Mobile != "+49-170-1234567" || u.Company != "OpenLab" || u.Locality != "Hamburg" || u.POSIX == nil || u.POSIX.Gecos != "John Doe" {
+		t.Fatalf("unexpected profile fields: %+v", u)
+	}
+
+	// Updating CN in OpenLDAP mutates cn in place without changing uid RDN, and ClearGecos clears gecos.
+	newCN := "John M. Doe"
+	updCN, err := drv.UpdateUser(ctx, u.DN, directory.UpdateUserInput{
+		CN:    &newCN,
+		POSIX: &directory.POSIXUser{ClearGecos: true},
+	})
+	if err != nil || updCN.CN != newCN || updCN.DN != u.DN || updCN.POSIX == nil || updCN.POSIX.Gecos != "" {
+		t.Fatalf("unexpected CN/ClearGecos update: %+v (err=%v)", updCN, err)
+	}
+
+	// Non-ASCII gecos is rejected.
+	if _, err := drv.UpdateUser(ctx, u.DN, directory.UpdateUserInput{
+		POSIX: &directory.POSIXUser{Gecos: "Иван"},
+	}); err == nil {
+		t.Fatal("expected error for non-ASCII gecos")
+	}
+
+	badTg := "@jdoe"
+	if _, err := drv.UpdateUser(ctx, u.DN, directory.UpdateUserInput{Telegram: &badTg}); !errors.Is(err, directory.ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported updating telegram when unsupported, got %v", err)
+	}
+	badMN := "Petrovich"
+	if _, err := drv.UpdateUser(ctx, u.DN, directory.UpdateUserInput{MiddleName: &badMN}); !errors.Is(err, directory.ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported updating middleName when unsupported, got %v", err)
+	}
+
+	// Add telegram and middleName via a shared AUXILIARY objectClass telegramAccount.
+	dc.seed("cn=Subschema", map[string][]string{
+		"objectClass": {"top", "subschema"},
+		"attributeTypes": {
+			`( 0.9.2342.19200300.100.1.41 NAME 'mobile' SYNTAX 1.3.6.1.4.1.1466.115.121.1.50 )`,
+			`( 2.5.4.7 NAME 'l' SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 )`,
+			`( 1.3.6.1.4.1.99999.1.1 NAME 'telegram' SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 SINGLE-VALUE )`,
+			`( 2.16.840.1.113730.3.1.34 NAME 'middleName' SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 SINGLE-VALUE )`,
+		},
+		"objectClasses": {
+			`( 2.5.6.0 NAME 'top' ABSTRACT MUST objectClass )`,
+			`( 2.16.840.1.113730.3.2.2 NAME 'inetOrgPerson' SUP top STRUCTURAL MUST ( cn $ sn ) MAY ( uid $ mail $ mobile $ o $ l ) )`,
+			`( 1.3.6.1.4.1.99999.2.1 NAME 'telegramAccount' SUP top AUXILIARY MAY ( telegram $ middleName ) )`,
+		},
+	})
+
+	drv2 := newMockOpenLDAPDriver(t, []string{dc.URL()}, config.FailoverModePriority)
+	drv2.RefreshSchema(ctx)
+	if !drv2.Capabilities().SupportsTelegram || !drv2.Capabilities().SupportsMiddleName {
+		t.Fatalf("expected both SupportsTelegram and SupportsMiddleName true, got %+v", drv2.Capabilities())
+	}
+
+	// Update existing user with BOTH telegram and middleName -> attaches shared auxiliary objectClass ONCE.
+	tgHandle := "@jdoe_tg"
+	mnVal := "Michael"
+	newCity := "Berlin"
+	upd, err := drv2.UpdateUser(ctx, u.DN, directory.UpdateUserInput{
+		Locality:   &newCity,
+		MiddleName: &mnVal,
+		Telegram:   &tgHandle,
+	})
+	if err != nil {
+		t.Fatalf("UpdateUser with telegram and middleName failed: %v", err)
+	}
+	if upd.Locality != "Berlin" || upd.Telegram != "@jdoe_tg" || upd.MiddleName != "Michael" {
+		t.Fatalf("unexpected updated user: %+v", upd)
+	}
+	dc.mu.Lock()
+	entry := dc.entries[strings.ToLower(u.DN)]
+	dc.mu.Unlock()
+	auxCount := 0
+	for _, oc := range entry.Attrs["objectClass"] {
+		if oc == "telegramAccount" {
+			auxCount++
+		}
+	}
+	if auxCount != 1 {
+		t.Fatalf("expected telegramAccount auxiliary objectClass attached exactly once, got %v", entry.Attrs["objectClass"])
+	}
+
+	// Create new user with telegram attaches auxiliary class on Add.
+	u2, err := drv2.CreateUser(ctx, directory.CreateUserInput{
+		Username: "jane",
+		Mobile:   "+49-170-9999999",
+		Company:  "OpenLab",
+		Locality: "Cologne",
+		Telegram: "@jane_tg",
+	})
+	if err != nil {
+		t.Fatalf("CreateUser with telegram failed: %v", err)
+	}
+	if u2.Telegram != "@jane_tg" || u2.Locality != "Cologne" || u2.Mobile != "+49-170-9999999" {
+		t.Fatalf("unexpected created user with telegram: %+v", u2)
+	}
+
+	// Clear telegram cleanly.
+	empty := ""
+	cleared, err := drv2.UpdateUser(ctx, u2.DN, directory.UpdateUserInput{Telegram: &empty})
+	if err != nil || cleared.Telegram != "" {
+		t.Fatalf("expected telegram cleared, got %+v (err=%v)", cleared, err)
+	}
+}

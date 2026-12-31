@@ -343,6 +343,10 @@ func (s *Server) buildMeResponse(ctx context.Context, sess *auth.Session, policy
 		maxBytes = directory.DefaultAvatarMaxBytes
 	}
 
+	if sr, ok := s.driver.(directory.SchemaRefresher); ok {
+		sr.RefreshSchema(ctx)
+	}
+
 	return map[string]any{
 		"user":         userMap,
 		"policy":       policy,

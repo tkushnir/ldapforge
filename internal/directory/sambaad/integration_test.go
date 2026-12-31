@@ -118,21 +118,58 @@ func TestSambaADLiveIntegration(t *testing.T) {
 	defer func() { _ = drv.DeleteOU(ctx, renamedDN) }()
 
 	// 5. User CRUD + unicodePwd + RFC2307 auto UID + duplicate UID rejection
+	if drv.Capabilities().SupportsTelegram || !drv.Capabilities().SupportsMiddleName {
+		t.Fatalf("unexpected stock Samba AD capabilities: %+v", drv.Capabilities())
+	}
 	created, err := drv.CreateUser(ctx, directory.CreateUserInput{
 		Username:           "inttestuser",
+		CN:                 "Integration Test CN",
 		DisplayName:        "Integration Test User",
 		GivenName:          "Int",
+		MiddleName:         "Mid",
 		Surname:            "Tester",
 		Email:              "inttest@lab.local",
+		Mobile:             "+1-555-0199",
+		Company:            "Lab Org",
+		Locality:           "Testville",
 		TargetOU:           renamedDN,
 		Password:           "Str0ng!IntTestPass",
 		MustChangePassword: false,
 		AutoAllocatePOSIX:  true,
+		POSIX:              &directory.POSIXUser{Gecos: "Int Mid Tester"},
 	})
 	if err != nil {
 		t.Fatalf("CreateUser failed: %v", err)
 	}
 	defer func() { _ = drv.DeleteUser(ctx, created.DN) }()
+
+	if created.CN != "Integration Test CN" || created.MiddleName != "Mid" || created.Mobile != "+1-555-0199" || created.Company != "Lab Org" || created.Locality != "Testville" || created.POSIX == nil || created.POSIX.Gecos != "Int Mid Tester" {
+		t.Fatalf("expected cn/middleName/mobile/company/l/gecos persisted on AD user, got %+v", created)
+	}
+	updCN := "Integration Test Renamed"
+	updMid := "Middle2"
+	updMobile := "+1-555-0299"
+	updCompany := "Lab Corp"
+	updLocality := "New City"
+	upd, err := drv.UpdateUser(ctx, created.DN, directory.UpdateUserInput{
+		CN:         &updCN,
+		MiddleName: &updMid,
+		Mobile:     &updMobile,
+		Company:    &updCompany,
+		Locality:   &updLocality,
+		POSIX:      &directory.POSIXUser{ClearGecos: true},
+	})
+	if err != nil || upd.CN != updCN || upd.DN == created.DN || upd.MiddleName != updMid || upd.Mobile != updMobile || upd.Company != updCompany || upd.Locality != updLocality || upd.POSIX == nil || upd.POSIX.Gecos != "" {
+		t.Fatalf("UpdateUser cn/middleName/mobile/company/l/clear_gecos failed: u=%+v err=%v", upd, err)
+	}
+	created.DN = upd.DN
+	unsupportedTg := "@no_schema"
+	if _, err := drv.UpdateUser(ctx, created.DN, directory.UpdateUserInput{Telegram: &unsupportedTg}); !errors.Is(err, directory.ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported writing telegram on stock Samba AD schema, got %v", err)
+	}
+	if _, err := drv.UpdateUser(ctx, "CN=Administrator,CN=Users,DC=lab,DC=local", directory.UpdateUserInput{CN: &updCN}); !errors.Is(err, directory.ErrProtectedObject) {
+		t.Fatalf("expected ErrProtectedObject renaming Administrator CN, got %v", err)
+	}
 
 	if !created.Enabled || created.POSIX == nil || created.POSIX.UIDNumber == nil {
 		t.Fatalf("expected enabled user with auto-allocated POSIX UID, got %+v", created)

@@ -4,15 +4,25 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-ldap/ldap/v3"
 
 	"github.com/tkushnir/ldapforge/internal/config"
 	"github.com/tkushnir/ldapforge/internal/directory"
 )
+
+type Driver struct {
+	cfg              *config.Config
+	cm               *directory.ConnManager
+	guard            *directory.Guardrails
+	telegramSchema   *directory.SchemaCache
+	middleNameSchema *directory.SchemaCache
+}
 
 const (
 	GroupKindGroupOfNames = "groupOfNames"
@@ -22,18 +32,20 @@ const (
 	ppolicyAdminLockTime = "000001010000Z"
 )
 
+var openLDAPUserBaseClasses = []string{"inetOrgPerson", "organizationalPerson", "person", "top"}
+
 func init() {
 	directory.Register(config.DriverOpenLDAP, New)
 }
 
-type Driver struct {
-	cfg   *config.Config
-	cm    *directory.ConnManager
-	guard *directory.Guardrails
-}
-
 func New(cfg *config.Config, cm *directory.ConnManager, guard *directory.Guardrails) (directory.DirectoryDriver, error) {
-	return &Driver{cfg: cfg, cm: cm, guard: guard}, nil
+	return &Driver{
+		cfg:              cfg,
+		cm:               cm,
+		guard:            guard,
+		telegramSchema:   directory.NewSchemaCache(directory.DefaultSchemaCacheTTL),
+		middleNameSchema: directory.NewSchemaCache(directory.DefaultSchemaCacheTTL),
+	}, nil
 }
 
 func (d *Driver) Name() string { return config.DriverOpenLDAP }
@@ -52,7 +64,47 @@ func (d *Driver) Capabilities() directory.Capabilities {
 		SupportsOUTree:       true,
 		SupportsArchiveOU:    d.cfg.Guardrails.ArchiveOU != "",
 		SupportsAvatar:       true,
+		SupportsTelegram:     d.telegramSchema.Get().Supported,
+		SupportsMiddleName:   d.middleNameSchema.Get().Supported,
 	}
+}
+
+func (d *Driver) ensureSchemas(c *directory.Conn) (telegram, middleName directory.SchemaAttrSupport) {
+	tg, tgOK := d.telegramSchema.Fresh()
+	mn, mnOK := d.middleNameSchema.Fresh()
+	if tgOK && mnOK {
+		return tg, mn
+	}
+	res, err := directory.ProbeSchemaAttributes(
+		c,
+		[]string{directory.TelegramAttribute, directory.MiddleNameAttribute},
+		openLDAPUserBaseClasses,
+		false,
+	)
+	if err != nil {
+		return d.telegramSchema.Get(), d.middleNameSchema.Get()
+	}
+	tg = res[strings.ToLower(directory.TelegramAttribute)]
+	mn = res[strings.ToLower(directory.MiddleNameAttribute)]
+	d.telegramSchema.Set(tg)
+	d.middleNameSchema.Set(mn)
+	return tg, mn
+}
+
+func (d *Driver) RefreshSchema(ctx context.Context) {
+	_, tgOK := d.telegramSchema.Fresh()
+	_, mnOK := d.middleNameSchema.Fresh()
+	if tgOK && mnOK {
+		return
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	c, err := d.cm.DialService(probeCtx)
+	if err != nil {
+		return
+	}
+	defer c.Close()
+	d.ensureSchemas(c)
 }
 
 func (d *Driver) Ping(ctx context.Context) error {
@@ -71,8 +123,17 @@ func (d *Driver) Ping(ctx context.Context) error {
 		[]string{"dn"},
 		nil,
 	)
-	_, err = c.Search(req)
-	return err
+	if _, err := c.Search(req); err != nil {
+		return err
+	}
+	d.ensureSchemas(c)
+	return nil
+}
+
+func hasObjectClass(classes []string, target string) bool {
+	return slices.ContainsFunc(classes, func(c string) bool {
+		return strings.EqualFold(c, target)
+	})
 }
 
 func posixObjectFilter(kind directory.POSIXIDKind) string {
@@ -177,11 +238,25 @@ func (d *Driver) findUserGroups(c *directory.Conn, userDN, uid string) []directo
 	return refs
 }
 
-func (d *Driver) userAttrs() []string {
+func (d *Driver) userAttrs(tg, mn directory.SchemaAttrSupport) []string {
 	attrs := []string{
 		"dn", "uid", "cn", "displayName", "givenName", "sn", "mail",
-		"telephoneNumber", "title", "departmentNumber", "o", "description",
+		"telephoneNumber", "mobile", "title", "departmentNumber", "o", "l", "description",
 		"pwdAccountLockedTime", "shadowExpire",
+	}
+	if mn.Supported {
+		attr := mn.AttrName
+		if attr == "" {
+			attr = directory.MiddleNameAttribute
+		}
+		attrs = append(attrs, attr)
+	}
+	if tg.Supported {
+		attr := tg.AttrName
+		if attr == "" {
+			attr = directory.TelegramAttribute
+		}
+		attrs = append(attrs, attr)
 	}
 	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 {
 		attrs = append(attrs, "uidNumber", "gidNumber", "homeDirectory", "loginShell", "gecos")
@@ -201,15 +276,32 @@ func (d *Driver) ListUsers(ctx context.Context, q directory.UserQuery) (*directo
 		base = d.cfg.LDAP.BaseDN
 	}
 
+	tg, mn := d.ensureSchemas(c)
+
 	filter := "(&(objectClass=inetOrgPerson)"
 	if s := strings.TrimSpace(q.Search); s != "" {
 		esc := ldap.EscapeFilter(s)
-		filter += fmt.Sprintf("(|(uid=*%s*)(cn=*%s*)(displayName=*%s*)(mail=*%s*)(givenName=*%s*)(sn=*%s*)(departmentNumber=*%s*)(title=*%s*))",
-			esc, esc, esc, esc, esc, esc, esc, esc)
+		var extraClauses strings.Builder
+		if mn.Supported {
+			attr := mn.AttrName
+			if attr == "" {
+				attr = directory.MiddleNameAttribute
+			}
+			extraClauses.WriteString("(" + attr + "=*" + esc + "*)")
+		}
+		if tg.Supported {
+			attr := tg.AttrName
+			if attr == "" {
+				attr = directory.TelegramAttribute
+			}
+			extraClauses.WriteString("(" + attr + "=*" + esc + "*)")
+		}
+		filter += fmt.Sprintf("(|(uid=*%s*)(cn=*%s*)(displayName=*%s*)(mail=*%s*)(givenName=*%s*)(sn=*%s*)(mobile=*%s*)(departmentNumber=*%s*)(o=*%s*)(l=*%s*)(title=*%s*)%s)",
+			esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, extraClauses.String())
 	}
 	filter += ")"
 
-	req := ldap.NewSearchRequest(base, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, 0, false, filter, d.userAttrs(), nil)
+	req := ldap.NewSearchRequest(base, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, 0, false, filter, d.userAttrs(tg, mn), nil)
 	entries, err := d.cm.SearchPaged(c, req)
 	if err != nil {
 		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
@@ -306,7 +398,8 @@ func (d *Driver) listAvatarObjects(c *directory.Conn, base string) map[string]bo
 }
 
 func (d *Driver) getUserOnConn(c *directory.Conn, dn string) (*directory.User, error) {
-	attrs := append(d.userAttrs(), "jpegPhoto")
+	tg, mn := d.ensureSchemas(c)
+	attrs := append(d.userAttrs(tg, mn), "jpegPhoto")
 	req := ldap.NewSearchRequest(dn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 10, false, "(objectClass=inetOrgPerson)", attrs, nil)
 	res, err := c.Search(req)
 	if err != nil {
@@ -330,6 +423,9 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 		return nil, errors.New("username (uid) is required")
 	}
 	cn := strings.TrimSpace(in.CN)
+	if cn == "" {
+		cn = strings.TrimSpace(in.Name)
+	}
 	if cn == "" {
 		cn = strings.TrimSpace(in.DisplayName)
 	}
@@ -372,6 +468,11 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 			homeDir = strings.TrimSpace(in.POSIX.HomeDirectory)
 			loginShell = strings.TrimSpace(in.POSIX.LoginShell)
 			gecos = strings.TrimSpace(in.POSIX.Gecos)
+			if gecos != "" {
+				if err := directory.ValidateGecos(gecos); err != nil {
+					return nil, err
+				}
+			}
 		}
 		useUPG := wantUPG && posixGID == nil
 		if posixUID == nil && (in.AutoAllocatePOSIX || d.cfg.POSIX.AutoAllocate) {
@@ -426,6 +527,29 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 		}
 	}
 
+	tgVal := strings.TrimSpace(in.Telegram)
+	mnVal := strings.TrimSpace(in.MiddleName)
+	var tg, mn directory.SchemaAttrSupport
+	if tgVal != "" || mnVal != "" {
+		tg, mn = d.ensureSchemas(c)
+		if tgVal != "" {
+			if !tg.Supported {
+				return nil, fmt.Errorf("%w: attribute %q is not defined in the directory schema", directory.ErrUnsupported, directory.TelegramAttribute)
+			}
+			if tg.AuxObjectClass != "" && !hasObjectClass(objectClasses, tg.AuxObjectClass) {
+				objectClasses = append(objectClasses, tg.AuxObjectClass)
+			}
+		}
+		if mnVal != "" {
+			if !mn.Supported {
+				return nil, fmt.Errorf("%w: attribute %q is not defined in the directory schema", directory.ErrUnsupported, directory.MiddleNameAttribute)
+			}
+			if mn.AuxObjectClass != "" && !hasObjectClass(objectClasses, mn.AuxObjectClass) {
+				objectClasses = append(objectClasses, mn.AuxObjectClass)
+			}
+		}
+	}
+
 	dn := fmt.Sprintf("uid=%s,%s", ldap.EscapeDN(uid), targetOU)
 	addReq := ldap.NewAddRequest(dn, nil)
 	addReq.Attribute("objectClass", objectClasses)
@@ -444,12 +568,28 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 	}
 	addOpt("displayName", displayName)
 	addOpt("givenName", in.GivenName)
+	if mnVal != "" {
+		attr := mn.AttrName
+		if attr == "" {
+			attr = directory.MiddleNameAttribute
+		}
+		addReq.Attribute(attr, []string{mnVal})
+	}
 	addOpt("mail", in.Email)
 	addOpt("telephoneNumber", in.TelephoneNumber)
+	addOpt("mobile", in.Mobile)
 	addOpt("title", in.Title)
 	addOpt("departmentNumber", in.Department)
 	addOpt("o", in.Company)
+	addOpt("l", in.Locality)
 	addOpt("description", in.Description)
+	if tgVal != "" {
+		attr := tg.AttrName
+		if attr == "" {
+			attr = directory.TelegramAttribute
+		}
+		addReq.Attribute(attr, []string{tgVal})
+	}
 
 	if posixUID != nil {
 		addReq.Attribute("uidNumber", []string{strconv.FormatInt(*posixUID, 10)})
@@ -507,15 +647,52 @@ func (d *Driver) UpdateUser(ctx context.Context, dn string, in directory.UpdateU
 		}
 	}
 
+	cnPtr := in.CN
+	if cnPtr == nil {
+		cnPtr = in.Name
+	}
+	if cnPtr != nil {
+		newCN := strings.TrimSpace(*cnPtr)
+		if newCN == "" {
+			return nil, errors.New("cn (name) cannot be empty")
+		}
+		mod.Replace("cn", []string{newCN})
+		changes++
+	}
+
 	apply("displayName", in.DisplayName)
 	apply("givenName", in.GivenName)
 	apply("sn", in.Surname)
 	apply("mail", in.Email)
 	apply("telephoneNumber", in.TelephoneNumber)
+	apply("mobile", in.Mobile)
 	apply("title", in.Title)
 	apply("departmentNumber", in.Department)
 	apply("o", in.Company)
+	apply("l", in.Locality)
 	apply("description", in.Description)
+
+	if in.Telegram != nil || in.MiddleName != nil {
+		tg, mn := d.ensureSchemas(c)
+		if in.MiddleName != nil {
+			ok, err := directory.ApplyOptionalSchemaAttrUpdate(c, dn, directory.MiddleNameAttribute, mn, *in.MiddleName, mod)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				changes++
+			}
+		}
+		if in.Telegram != nil {
+			ok, err := directory.ApplyOptionalSchemaAttrUpdate(c, dn, directory.TelegramAttribute, tg, *in.Telegram, mod)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				changes++
+			}
+		}
+	}
 
 	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 && in.POSIX != nil {
 		if in.POSIX.UIDNumber != nil {
@@ -541,8 +718,14 @@ func (d *Driver) UpdateUser(ctx context.Context, dn string, in directory.UpdateU
 			mod.Replace("loginShell", []string{strings.TrimSpace(in.POSIX.LoginShell)})
 			changes++
 		}
-		if in.POSIX.Gecos != "" {
-			mod.Replace("gecos", []string{strings.TrimSpace(in.POSIX.Gecos)})
+		if gecos := strings.TrimSpace(in.POSIX.Gecos); gecos != "" {
+			if err := directory.ValidateGecos(gecos); err != nil {
+				return nil, err
+			}
+			mod.Replace("gecos", []string{gecos})
+			changes++
+		} else if in.POSIX.ClearGecos {
+			mod.Replace("gecos", []string{})
 			changes++
 		}
 	}
@@ -1328,12 +1511,16 @@ func (d *Driver) entryToUser(e *ldap.Entry, groups []directory.GroupRef) directo
 		CN:              e.GetAttributeValue("cn"),
 		DisplayName:     displayName,
 		GivenName:       e.GetAttributeValue("givenName"),
+		MiddleName:      e.GetAttributeValue(directory.MiddleNameAttribute),
 		Surname:         e.GetAttributeValue("sn"),
 		Email:           e.GetAttributeValue("mail"),
 		TelephoneNumber: e.GetAttributeValue("telephoneNumber"),
+		Mobile:          e.GetAttributeValue("mobile"),
 		Title:           e.GetAttributeValue("title"),
 		Department:      e.GetAttributeValue("departmentNumber"),
 		Company:         e.GetAttributeValue("o"),
+		Locality:        e.GetAttributeValue("l"),
+		Telegram:        e.GetAttributeValue(directory.TelegramAttribute),
 		Description:     e.GetAttributeValue("description"),
 		OU:              directory.ParentDN(e.DN),
 		Enabled:         !disabled,

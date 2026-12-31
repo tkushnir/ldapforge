@@ -112,6 +112,16 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if strings.TrimSpace(in.CN) == "" && strings.TrimSpace(in.Name) != "" {
+		in.CN = in.Name
+	}
+	if in.POSIX != nil && strings.TrimSpace(in.POSIX.Gecos) != "" {
+		if err := directory.ValidateGecos(strings.TrimSpace(in.POSIX.Gecos)); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_gecos", err.Error())
+			return
+		}
+	}
+
 	if strings.TrimSpace(in.TargetOU) == "" {
 		if actor.Policy.DefaultUserOU != "" {
 			in.TargetOU = actor.Policy.DefaultUserOU
@@ -172,13 +182,34 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if in.CN == nil && in.Name != nil {
+		in.CN = in.Name
+	}
+	if in.CN != nil && strings.TrimSpace(*in.CN) == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "Attribute \"cn\" (name) cannot be empty")
+		return
+	}
+	if in.POSIX != nil && strings.TrimSpace(in.POSIX.Gecos) != "" {
+		if err := directory.ValidateGecos(strings.TrimSpace(in.POSIX.Gecos)); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_gecos", err.Error())
+			return
+		}
+	}
+
 	// Enforce per-field RBAC editing restrictions.
 	changed := map[string]any{}
-	checkField := func(name string, ptr *string) bool {
+	checkField := func(name string, ptr *string, aliases ...string) bool {
 		if ptr == nil {
 			return true
 		}
-		if !actor.Policy.CanEditUserField(dn, name) {
+		allowed := actor.Policy.CanEditUserField(dn, name)
+		for _, alias := range aliases {
+			if allowed {
+				break
+			}
+			allowed = actor.Policy.CanEditUserField(dn, alias)
+		}
+		if !allowed {
 			s.auditEvent(actor, "user.update", dn, map[string]any{"blocked_field": name}, errDenied)
 			writeError(w, http.StatusForbidden, "field_forbidden", fmt.Sprintf("Your role cannot edit attribute %q", name))
 			return false
@@ -187,19 +218,28 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 
-	if !checkField("displayName", in.DisplayName) ||
+	if !checkField("cn", in.CN, "name") ||
+		!checkField("displayName", in.DisplayName) ||
 		!checkField("givenName", in.GivenName) ||
+		!checkField("middleName", in.MiddleName) ||
 		!checkField("sn", in.Surname) ||
 		!checkField("mail", in.Email) ||
 		!checkField("telephoneNumber", in.TelephoneNumber) ||
+		!checkField("mobile", in.Mobile) ||
 		!checkField("title", in.Title) ||
 		!checkField("department", in.Department) ||
 		!checkField("company", in.Company) ||
+		!checkField("l", in.Locality, "locality") ||
+		!checkField("telegram", in.Telegram) ||
 		!checkField("description", in.Description) {
 		return
 	}
 	if in.POSIX != nil {
-		if !actor.Policy.CanEditUserField(dn, "posix") && !actor.Policy.CanEditUserField(dn, "uidNumber") {
+		onlyGecos := in.POSIX.UIDNumber == nil && in.POSIX.GIDNumber == nil &&
+			in.POSIX.HomeDirectory == "" && in.POSIX.LoginShell == "" &&
+			(in.POSIX.Gecos != "" || in.POSIX.ClearGecos)
+		canPOSIX := actor.Policy.CanEditUserField(dn, "posix") || actor.Policy.CanEditUserField(dn, "uidNumber")
+		if !canPOSIX && (!onlyGecos || !actor.Policy.CanEditUserField(dn, "gecos")) {
 			s.auditEvent(actor, "user.update", dn, map[string]any{"blocked_field": "posix"}, errDenied)
 			writeError(w, http.StatusForbidden, "field_forbidden", "Your role cannot edit POSIX attributes")
 			return
@@ -500,11 +540,17 @@ func maskUserFields(u directory.User, p *rbac.EffectivePolicy) directory.User {
 	if p == nil {
 		return u
 	}
+	if !p.IsFieldVisible("cn") && !p.IsFieldVisible("name") {
+		u.CN = ""
+	}
 	if !p.IsFieldVisible("displayName") {
 		u.DisplayName = ""
 	}
 	if !p.IsFieldVisible("givenName") {
 		u.GivenName = ""
+	}
+	if !p.IsFieldVisible("middleName") {
+		u.MiddleName = ""
 	}
 	if !p.IsFieldVisible("sn") {
 		u.Surname = ""
@@ -515,6 +561,9 @@ func maskUserFields(u directory.User, p *rbac.EffectivePolicy) directory.User {
 	if !p.IsFieldVisible("telephoneNumber") {
 		u.TelephoneNumber = ""
 	}
+	if !p.IsFieldVisible("mobile") {
+		u.Mobile = ""
+	}
 	if !p.IsFieldVisible("title") {
 		u.Title = ""
 	}
@@ -524,6 +573,12 @@ func maskUserFields(u directory.User, p *rbac.EffectivePolicy) directory.User {
 	if !p.IsFieldVisible("company") {
 		u.Company = ""
 	}
+	if !p.IsFieldVisible("l") && !p.IsFieldVisible("locality") {
+		u.Locality = ""
+	}
+	if !p.IsFieldVisible("telegram") {
+		u.Telegram = ""
+	}
 	if !p.IsFieldVisible("description") {
 		u.Description = ""
 	}
@@ -531,7 +586,7 @@ func maskUserFields(u directory.User, p *rbac.EffectivePolicy) directory.User {
 		u.HasAvatar = false
 		u.AvatarETag = ""
 	}
-	if !p.IsFieldVisible("posix") && !p.IsFieldVisible("uidNumber") {
+	if !p.IsFieldVisible("posix") && !p.IsFieldVisible("uidNumber") && !p.IsFieldVisible("gecos") {
 		u.POSIX = nil
 	}
 	return u

@@ -76,6 +76,8 @@ type Capabilities struct {
 	SupportsOUTree       bool     `json:"supports_ou_tree"`
 	SupportsArchiveOU    bool     `json:"supports_archive_ou"`
 	SupportsAvatar       bool     `json:"supports_avatar"`
+	SupportsTelegram     bool     `json:"supports_telegram"`
+	SupportsMiddleName   bool     `json:"supports_middle_name"`
 }
 
 // AuthIdentity represents the identity resolved during direct LDAP login.
@@ -108,6 +110,7 @@ type POSIXUser struct {
 	HomeDirectory string `json:"home_directory,omitempty"`
 	LoginShell    string `json:"login_shell,omitempty"`
 	Gecos         string `json:"gecos,omitempty"`
+	ClearGecos    bool   `json:"clear_gecos,omitempty"`
 	NISDomain     string `json:"nis_domain,omitempty"`
 }
 
@@ -119,12 +122,16 @@ type User struct {
 	CN                 string     `json:"cn"`
 	DisplayName        string     `json:"display_name"`
 	GivenName          string     `json:"given_name"`
+	MiddleName         string     `json:"middle_name,omitempty"`
 	Surname            string     `json:"sn"`
 	Email              string     `json:"mail"`
 	TelephoneNumber    string     `json:"telephone_number"`
+	Mobile             string     `json:"mobile"`
 	Title              string     `json:"title"`
 	Department         string     `json:"department"`
 	Company            string     `json:"company"`
+	Locality           string     `json:"l"`
+	Telegram           string     `json:"telegram,omitempty"`
 	Description        string     `json:"description"`
 	OU                 string     `json:"ou"`
 	Enabled            bool       `json:"enabled"`
@@ -201,15 +208,20 @@ type GroupQuery struct {
 type CreateUserInput struct {
 	Username           string     `json:"username"`
 	CN                 string     `json:"cn,omitempty"`
+	Name               string     `json:"name,omitempty"`
 	UserPrincipalName  string     `json:"user_principal_name,omitempty"`
 	DisplayName        string     `json:"display_name"`
 	GivenName          string     `json:"given_name"`
+	MiddleName         string     `json:"middle_name,omitempty"`
 	Surname            string     `json:"sn"`
 	Email              string     `json:"mail"`
 	TelephoneNumber    string     `json:"telephone_number"`
+	Mobile             string     `json:"mobile"`
 	Title              string     `json:"title"`
 	Department         string     `json:"department"`
 	Company            string     `json:"company"`
+	Locality           string     `json:"l"`
+	Telegram           string     `json:"telegram,omitempty"`
 	Description        string     `json:"description"`
 	TargetOU           string     `json:"target_ou"`
 	Password           string     `json:"password"`
@@ -224,14 +236,20 @@ type CreateUserInput struct {
 }
 
 type UpdateUserInput struct {
+	CN              *string    `json:"cn,omitempty"`
+	Name            *string    `json:"name,omitempty"`
 	DisplayName     *string    `json:"display_name,omitempty"`
 	GivenName       *string    `json:"given_name,omitempty"`
+	MiddleName      *string    `json:"middle_name,omitempty"`
 	Surname         *string    `json:"sn,omitempty"`
 	Email           *string    `json:"mail,omitempty"`
 	TelephoneNumber *string    `json:"telephone_number,omitempty"`
+	Mobile          *string    `json:"mobile,omitempty"`
 	Title           *string    `json:"title,omitempty"`
 	Department      *string    `json:"department,omitempty"`
 	Company         *string    `json:"company,omitempty"`
+	Locality        *string    `json:"l,omitempty"`
+	Telegram        *string    `json:"telegram,omitempty"`
 	Description     *string    `json:"description,omitempty"`
 	POSIX           *POSIXUser `json:"posix,omitempty"`
 }
@@ -340,6 +358,26 @@ func FirstRDNValue(dn string) string {
 		return rdn
 	}
 	return strings.TrimSpace(after)
+}
+
+// UnescapeFirstRDNValue decodes the first RDN attribute value using RFC 4514 DN parsing.
+func UnescapeFirstRDNValue(dn string) string {
+	parsed, err := ldap.ParseDN(dn)
+	if err == nil && len(parsed.RDNs) > 0 && len(parsed.RDNs[0].Attributes) > 0 {
+		return parsed.RDNs[0].Attributes[0].Value
+	}
+	return FirstRDNValue(dn)
+}
+
+// ValidateGecos checks that a POSIX gecos value uses only printable 7-bit ASCII
+// characters as required by LDAP IA5String syntax (OID 1.3.6.1.4.1.1466.115.121.1.26).
+func ValidateGecos(val string) error {
+	for i := range len(val) {
+		if val[i] < 0x20 || val[i] > 0x7e {
+			return errors.New("gecos must contain only printable 7-bit ASCII characters (LDAP IA5String syntax)")
+		}
+	}
+	return nil
 }
 
 func findUnescapedComma(s string) int {

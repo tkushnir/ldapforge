@@ -23,22 +23,29 @@ import (
 )
 
 type mockDriver struct {
-	users          map[string]directory.User
-	groups         map[string]directory.Group
-	avatars        map[string][]byte
-	pingErr        error
-	lastCreateUser directory.CreateUserInput
+	users            map[string]directory.User
+	groups           map[string]directory.Group
+	avatars          map[string][]byte
+	pingErr          error
+	supportsTelegram bool
+	schemaRefreshed  bool
+	lastCreateUser   directory.CreateUserInput
 }
 
 func (m *mockDriver) Name() string { return "samba-ad" }
+func (m *mockDriver) RefreshSchema(context.Context) {
+	m.schemaRefreshed = true
+}
 func (m *mockDriver) Capabilities() directory.Capabilities {
 	return directory.Capabilities{
-		DriverName:      "samba-ad",
-		SupportsUAC:     true,
-		SupportsLockout: true,
-		SupportsOUTree:  true,
-		SupportsAvatar:  true,
-		GroupKinds:      []string{"ad_group"},
+		DriverName:         "samba-ad",
+		SupportsUAC:        true,
+		SupportsLockout:    true,
+		SupportsOUTree:     true,
+		SupportsAvatar:     true,
+		SupportsTelegram:   m.supportsTelegram,
+		SupportsMiddleName: true,
+		GroupKinds:         []string{"ad_group"},
 	}
 }
 func (m *mockDriver) Ping(context.Context) error { return m.pingErr }
@@ -93,8 +100,27 @@ func (m *mockDriver) GetUser(_ context.Context, dn string) (*directory.User, err
 }
 func (m *mockDriver) CreateUser(_ context.Context, in directory.CreateUserInput) (*directory.User, error) {
 	m.lastCreateUser = in
-	dn := "CN=" + in.Username + "," + in.TargetOU
-	u := directory.User{DN: dn, ID: directory.EncodeDN(dn), Username: in.Username, DisplayName: in.DisplayName, Email: in.Email, OU: in.TargetOU, Enabled: true}
+	cn := strings.TrimSpace(in.CN)
+	if cn == "" {
+		cn = in.Username
+	}
+	dn := "CN=" + cn + "," + in.TargetOU
+	u := directory.User{
+		DN:          dn,
+		ID:          directory.EncodeDN(dn),
+		CN:          cn,
+		Username:    in.Username,
+		DisplayName: in.DisplayName,
+		MiddleName:  in.MiddleName,
+		Email:       in.Email,
+		Mobile:      in.Mobile,
+		Company:     in.Company,
+		Locality:    in.Locality,
+		Telegram:    in.Telegram,
+		POSIX:       in.POSIX,
+		OU:          in.TargetOU,
+		Enabled:     true,
+	}
 	m.users[dn] = u
 	return &u, nil
 }
@@ -105,6 +131,38 @@ func (m *mockDriver) UpdateUser(_ context.Context, dn string, in directory.Updat
 	}
 	if in.Email != nil {
 		u.Email = *in.Email
+	}
+	if in.MiddleName != nil {
+		u.MiddleName = *in.MiddleName
+	}
+	if in.Mobile != nil {
+		u.Mobile = *in.Mobile
+	}
+	if in.Company != nil {
+		u.Company = *in.Company
+	}
+	if in.Locality != nil {
+		u.Locality = *in.Locality
+	}
+	if in.Telegram != nil {
+		u.Telegram = *in.Telegram
+	}
+	if in.POSIX != nil {
+		if u.POSIX == nil {
+			u.POSIX = &directory.POSIXUser{}
+		}
+		if in.POSIX.Gecos != "" {
+			u.POSIX.Gecos = in.POSIX.Gecos
+		} else if in.POSIX.ClearGecos {
+			u.POSIX.Gecos = ""
+		}
+	}
+	if in.CN != nil && strings.TrimSpace(*in.CN) != "" && strings.TrimSpace(*in.CN) != u.CN {
+		delete(m.users, dn)
+		u.CN = strings.TrimSpace(*in.CN)
+		u.DN = "CN=" + u.CN + "," + directory.ParentDN(dn)
+		u.ID = directory.EncodeDN(u.DN)
+		dn = u.DN
 	}
 	m.users[dn] = u
 	return &u, nil

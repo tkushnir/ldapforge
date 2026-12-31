@@ -145,6 +145,9 @@ export function DashboardPage() {
                 {me.capabilities.supports_avatar && (
                   <span className="rounded bg-sky-50 px-2 py-0.5 text-xs text-sky-700">Avatars</span>
                 )}
+                {me.capabilities.supports_telegram && (
+                  <span className="rounded bg-sky-50 px-2 py-0.5 text-xs text-sky-700">Telegram</span>
+                )}
                 {me.capabilities.group_kinds.map((k) => (
                   <span key={k} className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700">{k}</span>
                 ))}

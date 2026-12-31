@@ -63,14 +63,19 @@ export function UserDetailPage() {
   });
 
   // Editable profile fields
+  const [cn, setCn] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [givenName, setGivenName] = useState('');
+  const [middleName, setMiddleName] = useState('');
   const [sn, setSn] = useState('');
   const [mail, setMail] = useState('');
   const [telephone, setTelephone] = useState('');
+  const [mobile, setMobile] = useState('');
   const [title, setTitle] = useState('');
   const [department, setDepartment] = useState('');
   const [company, setCompany] = useState('');
+  const [locality, setLocality] = useState('');
+  const [telegram, setTelegram] = useState('');
   const [description, setDescription] = useState('');
 
   // POSIX fields
@@ -78,6 +83,7 @@ export function UserDetailPage() {
   const [gidNumber, setGidNumber] = useState('');
   const [homeDir, setHomeDir] = useState('');
   const [loginShell, setLoginShell] = useState('');
+  const [gecos, setGecos] = useState('');
 
   // UAC / Password / Move / Group state
   const [newPassword, setNewPassword] = useState('');
@@ -100,19 +106,25 @@ export function UserDetailPage() {
   const u = userQ.data;
   useEffect(() => {
     if (!u) return;
+    setCn(u.cn || '');
     setDisplayName(u.display_name || '');
     setGivenName(u.given_name || '');
+    setMiddleName(u.middle_name || '');
     setSn(u.sn || '');
     setMail(u.mail || '');
     setTelephone(u.telephone_number || '');
+    setMobile(u.mobile || '');
     setTitle(u.title || '');
     setDepartment(u.department || '');
     setCompany(u.company || '');
+    setLocality(u.l || '');
+    setTelegram(u.telegram || '');
     setDescription(u.description || '');
     setUidNumber(u.posix?.uid_number != null ? String(u.posix.uid_number) : '');
     setGidNumber(u.posix?.gid_number != null ? String(u.posix.gid_number) : '');
     setHomeDir(u.posix?.home_directory || '');
     setLoginShell(u.posix?.login_shell || '');
+    setGecos(u.posix?.gecos || '');
     setPwNeverExp(u.password_never_expires);
     setMustChangeFlag(u.must_change_password);
     setExpiresDate(u.account_expires ? u.account_expires.slice(0, 10) : '');
@@ -205,26 +217,56 @@ export function UserDetailPage() {
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     const payload: Record<string, unknown> = {};
+    if ((isEditable('cn') || isEditable('name')) && !u.protected && cn.trim()) {
+      payload.cn = cn.trim();
+    }
     if (isEditable('displayName')) payload.display_name = displayName;
     if (isEditable('givenName')) payload.given_name = givenName;
+    if (me.capabilities.supports_middle_name && isEditable('middleName')) payload.middle_name = middleName;
     if (isEditable('sn')) payload.sn = sn;
     if (isEditable('mail')) payload.mail = mail;
     if (isEditable('telephoneNumber')) payload.telephone_number = telephone;
+    if (isEditable('mobile')) payload.mobile = mobile;
     if (isEditable('title')) payload.title = title;
     if (isEditable('department')) payload.department = department;
     if (isEditable('company')) payload.company = company;
+    if (isEditable('l') || isEditable('locality')) payload.l = locality;
+    if (me.capabilities.supports_telegram && isEditable('telegram')) payload.telegram = telegram;
     if (isEditable('description')) payload.description = description;
-    if (me.capabilities.posix_enabled && (isEditable('posix') || isEditable('uidNumber'))) {
-      payload.posix = {
-        uid_number: uidNumber ? Number(uidNumber) : null,
-        gid_number: gidNumber ? Number(gidNumber) : null,
-        home_directory: homeDir,
-        login_shell: loginShell,
-      };
+    const canEditPOSIX = isEditable('posix') || isEditable('uidNumber');
+    const canEditGecos = canEditPOSIX || isEditable('gecos');
+    if (me.capabilities.posix_enabled && canEditGecos) {
+      const trimmedGecos = gecos.trim();
+      const hadGecos = Boolean(u.posix?.gecos);
+      if (canEditPOSIX) {
+        payload.posix = {
+          uid_number: uidNumber ? Number(uidNumber) : null,
+          gid_number: gidNumber ? Number(gidNumber) : null,
+          home_directory: homeDir,
+          login_shell: loginShell,
+          ...(trimmedGecos ? { gecos: trimmedGecos } : hadGecos ? { clear_gecos: true } : {}),
+        };
+      } else if (trimmedGecos || hadGecos) {
+        payload.posix = trimmedGecos ? { gecos: trimmedGecos } : { clear_gecos: true };
+      }
     }
-    await runAction(async () => {
-      await api.updateUser(id, payload);
-    }, t('users.saved'));
+    setNotice(null);
+    setBusy(true);
+    try {
+      const updated = await api.updateUser(id, payload);
+      await qc.invalidateQueries({ queryKey: ['users'] });
+      if (updated.id && updated.id !== id) {
+        qc.setQueryData(['user', updated.id], updated);
+        navigate(`/users/${updated.id}`, { replace: true });
+      } else {
+        await qc.invalidateQueries({ queryKey: ['user', id] });
+      }
+      setNotice({ kind: 'ok', text: t('users.saved') });
+    } catch (err) {
+      setNotice({ kind: 'err', text: err instanceof APIError ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleResetPassword = async (e: React.FormEvent) => {
@@ -401,6 +443,19 @@ export function UserDetailPage() {
           <form onSubmit={handleSaveProfile} className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs space-y-4">
             <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">{t('users.profileSection')}</h2>
             <div className="grid gap-4 sm:grid-cols-2">
+              {(isVisible('cn') || isVisible('name')) && (
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700">{t('users.cn')}</label>
+                  <input
+                    type="text"
+                    required
+                    disabled={(!isEditable('cn') && !isEditable('name')) || u.protected}
+                    value={cn}
+                    onChange={(e) => setCn(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-50 disabled:text-slate-500"
+                  />
+                </div>
+              )}
               {isVisible('displayName') && (
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-700">{t('users.displayName')}</label>
@@ -437,6 +492,18 @@ export function UserDetailPage() {
                   />
                 </div>
               )}
+              {(me.capabilities.supports_middle_name || Boolean(u.middle_name)) && isVisible('middleName') && (
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700">{t('users.middleName')}</label>
+                  <input
+                    type="text"
+                    disabled={!me.capabilities.supports_middle_name || !isEditable('middleName')}
+                    value={middleName}
+                    onChange={(e) => setMiddleName(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-50 disabled:text-slate-500"
+                  />
+                </div>
+              )}
               {isVisible('sn') && (
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-700">{t('users.sn')}</label>
@@ -457,6 +524,18 @@ export function UserDetailPage() {
                     disabled={!isEditable('telephoneNumber')}
                     value={telephone}
                     onChange={(e) => setTelephone(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-50 disabled:text-slate-500"
+                  />
+                </div>
+              )}
+              {isVisible('mobile') && (
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700">{t('users.mobile')}</label>
+                  <input
+                    type="text"
+                    disabled={!isEditable('mobile')}
+                    value={mobile}
+                    onChange={(e) => setMobile(e.target.value)}
                     className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-50 disabled:text-slate-500"
                   />
                 </div>
@@ -497,6 +576,31 @@ export function UserDetailPage() {
                   />
                 </div>
               )}
+              {(isVisible('l') || isVisible('locality')) && (
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700">{t('users.locality')}</label>
+                  <input
+                    type="text"
+                    disabled={!isEditable('l') && !isEditable('locality')}
+                    value={locality}
+                    onChange={(e) => setLocality(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-50 disabled:text-slate-500"
+                  />
+                </div>
+              )}
+              {me.capabilities.supports_telegram && isVisible('telegram') && (
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700">{t('users.telegram')}</label>
+                  <input
+                    type="text"
+                    placeholder="@username"
+                    disabled={!isEditable('telegram')}
+                    value={telegram}
+                    onChange={(e) => setTelegram(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-50 disabled:text-slate-500"
+                  />
+                </div>
+              )}
               {isVisible('description') && (
                 <div className="sm:col-span-2">
                   <label className="mb-1 block text-xs font-medium text-slate-700">{t('users.description')}</label>
@@ -511,7 +615,7 @@ export function UserDetailPage() {
               )}
             </div>
 
-            {me.capabilities.posix_enabled && (isVisible('posix') || isVisible('uidNumber')) && (
+            {me.capabilities.posix_enabled && (isVisible('posix') || isVisible('uidNumber') || isVisible('gecos')) && (
               <div className="border-t border-slate-100 pt-4 space-y-3">
                 <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">{t('users.posixSection')}</h3>
                 <div className="grid gap-3 sm:grid-cols-2">
@@ -590,6 +694,18 @@ export function UserDetailPage() {
                       onChange={(e) => setLoginShell(e.target.value)}
                       className="w-full rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-sm disabled:bg-slate-50"
                     />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="mb-1 block text-xs font-medium text-slate-700">{t('users.gecos')}</label>
+                    <input
+                      type="text"
+                      disabled={!isEditable('posix') && !isEditable('uidNumber') && !isEditable('gecos')}
+                      value={gecos}
+                      onChange={(e) => setGecos(e.target.value)}
+                      placeholder={t('users.gecosPlaceholder')}
+                      className="w-full rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-sm disabled:bg-slate-50"
+                    />
+                    <p className="mt-1 text-[11px] text-slate-500">{t('users.gecosHint')}</p>
                   </div>
                 </div>
               </div>

@@ -29,14 +29,19 @@ export function CreateUserPage() {
   const defaultOU = me?.policy.default_user_ou || me?.directory.user_base_dn || '';
 
   const [username, setUsername] = useState('');
+  const [cn, setCn] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [givenName, setGivenName] = useState('');
+  const [middleName, setMiddleName] = useState('');
   const [sn, setSn] = useState('');
   const [mail, setMail] = useState('');
   const [telephone, setTelephone] = useState('');
+  const [mobile, setMobile] = useState('');
   const [title, setTitle] = useState('');
   const [department, setDepartment] = useState('');
   const [company, setCompany] = useState('');
+  const [locality, setLocality] = useState('');
+  const [telegram, setTelegram] = useState('');
   const [description, setDescription] = useState('');
   const [targetOU, setTargetOU] = useState(defaultOU);
   const [password, setPassword] = useState('');
@@ -52,6 +57,7 @@ export function CreateUserPage() {
   const [gidNumber, setGidNumber] = useState('');
   const [homeDir, setHomeDir] = useState('');
   const [loginShell, setLoginShell] = useState(me?.directory.posix.default_shell ?? '/bin/bash');
+  const [gecos, setGecos] = useState('');
   const [uidCheck, setUidCheck] = useState<'idle' | 'unique' | 'taken' | 'taken_group'>('idle');
 
   const [pwModalOpen, setPwModalOpen] = useState(false);
@@ -138,9 +144,11 @@ export function CreateUserPage() {
         sn,
         mail,
         telephone_number: telephone,
+        mobile,
         title,
         department,
         company,
+        l: locality,
         description,
         target_ou: targetOU || defaultOU,
         password,
@@ -149,15 +157,25 @@ export function CreateUserPage() {
         password_never_expires: neverExpires,
         groups: selectedGroups,
       };
+      if (cn.trim() && (canEdit('cn') || canEdit('name'))) {
+        payload.cn = cn.trim();
+      }
+      if (me.capabilities.supports_middle_name && canEdit('middleName')) {
+        payload.middle_name = middleName;
+      }
+      if (me.capabilities.supports_telegram && canEdit('telegram')) {
+        payload.telegram = telegram;
+      }
       if (me.capabilities.posix_enabled) {
         payload.auto_allocate_posix = autoPOSIX;
         payload.user_private_group = userPrivateGroup;
-        if (!autoPOSIX || uidNumber || (!userPrivateGroup && gidNumber) || homeDir || loginShell) {
+        if (!autoPOSIX || uidNumber || (!userPrivateGroup && gidNumber) || homeDir || loginShell || gecos.trim()) {
           payload.posix = {
             uid_number: uidNumber ? Number(uidNumber) : null,
             gid_number: userPrivateGroup ? null : (gidNumber ? Number(gidNumber) : null),
             home_directory: homeDir,
             login_shell: loginShell,
+            ...(gecos.trim() ? { gecos: gecos.trim() } : {}),
           };
         }
       }
@@ -241,6 +259,22 @@ export function CreateUserPage() {
               />
             </div>
 
+            {(canEdit('cn') || canEdit('name')) && (
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700">
+                  {t('users.cn')} {(isReq('cn') || isReq('name')) && '*'}
+                </label>
+                <input
+                  type="text"
+                  required={isReq('cn') || isReq('name')}
+                  placeholder={t('users.cnPlaceholder')}
+                  value={cn}
+                  onChange={(e) => setCn(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+            )}
+
             {canEdit('displayName') && (
               <div>
                 <label className="mb-1 block text-xs font-medium text-slate-700">
@@ -266,6 +300,21 @@ export function CreateUserPage() {
                   required={isReq('givenName')}
                   value={givenName}
                   onChange={(e) => setGivenName(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+            )}
+
+            {me.capabilities.supports_middle_name && canEdit('middleName') && (
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700">
+                  {t('users.middleName')} {isReq('middleName') && '*'}
+                </label>
+                <input
+                  type="text"
+                  required={isReq('middleName')}
+                  value={middleName}
+                  onChange={(e) => setMiddleName(e.target.value)}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
                 />
               </div>
@@ -313,6 +362,21 @@ export function CreateUserPage() {
               </div>
             )}
 
+            {canEdit('mobile') && (
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700">
+                  {t('users.mobile')} {isReq('mobile') && '*'}
+                </label>
+                <input
+                  type="text"
+                  required={isReq('mobile')}
+                  value={mobile}
+                  onChange={(e) => setMobile(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+            )}
+
             {canEdit('title') && (
               <div>
                 <label className="mb-1 block text-xs font-medium text-slate-700">{t('users.titleField')}</label>
@@ -339,11 +403,45 @@ export function CreateUserPage() {
 
             {canEdit('company') && (
               <div>
-                <label className="mb-1 block text-xs font-medium text-slate-700">{t('users.company')}</label>
+                <label className="mb-1 block text-xs font-medium text-slate-700">
+                  {t('users.company')} {isReq('company') && '*'}
+                </label>
                 <input
                   type="text"
+                  required={isReq('company')}
                   value={company}
                   onChange={(e) => setCompany(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+            )}
+
+            {(canEdit('l') || canEdit('locality')) && (
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700">
+                  {t('users.locality')} {(isReq('l') || isReq('locality')) && '*'}
+                </label>
+                <input
+                  type="text"
+                  required={isReq('l') || isReq('locality')}
+                  value={locality}
+                  onChange={(e) => setLocality(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+            )}
+
+            {me.capabilities.supports_telegram && canEdit('telegram') && (
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700">
+                  {t('users.telegram')} {isReq('telegram') && '*'}
+                </label>
+                <input
+                  type="text"
+                  required={isReq('telegram')}
+                  placeholder="@username"
+                  value={telegram}
+                  onChange={(e) => setTelegram(e.target.value)}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
                 />
               </div>
@@ -542,6 +640,17 @@ export function CreateUserPage() {
                   onChange={(e) => setLoginShell(e.target.value)}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
                 />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="mb-1 block text-xs font-medium text-slate-700">{t('users.gecos')}</label>
+                <input
+                  type="text"
+                  value={gecos}
+                  onChange={(e) => setGecos(e.target.value)}
+                  placeholder={t('users.gecosPlaceholder')}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
+                />
+                <p className="mt-1 text-[11px] text-slate-500">{t('users.gecosHint')}</p>
               </div>
             </div>
           </section>
