@@ -168,10 +168,40 @@ func TestSambaADLiveIntegration(t *testing.T) {
 		Search: "inttest",
 		Status: "enabled",
 		POSIX:  "with",
+		Scope:  directory.ObjectScopeOrganization,
 		All:    true,
 	})
-	if err != nil || listedUsers.Total != 1 || listedUsers.Items[0].Username != "inttestuser" {
+	if err != nil || listedUsers.Total != 1 || listedUsers.Items[0].Username != "inttestuser" || listedUsers.Items[0].System {
 		t.Fatalf("ListUsers filtered unexpected: %+v (err=%v)", listedUsers, err)
+	}
+
+	// Verify directory-wide organization vs system scope filtering on users and groups.
+	orgUsers, err := drv.ListUsers(ctx, directory.UserQuery{Scope: directory.ObjectScopeOrganization, All: true})
+	if err != nil {
+		t.Fatalf("ListUsers(organization) failed: %v", err)
+	}
+	for _, u := range orgUsers.Items {
+		if u.System || strings.EqualFold(u.Username, "Administrator") || strings.EqualFold(u.Username, "Guest") || strings.EqualFold(u.Username, "krbtgt") {
+			t.Fatalf("expected built-in user excluded from organization scope, got %+v", u)
+		}
+	}
+	sysUsers, err := drv.ListUsers(ctx, directory.UserQuery{Scope: directory.ObjectScopeSystem, All: true})
+	if err != nil || sysUsers.Total == 0 {
+		t.Fatalf("expected built-in AD users in system scope, got total=%d err=%v", sysUsers.Total, err)
+	}
+
+	orgGroups, err := drv.ListGroups(ctx, directory.GroupQuery{Scope: directory.ObjectScopeOrganization, All: true})
+	if err != nil || orgGroups.Total == 0 {
+		t.Fatalf("ListGroups(organization) failed: total=%d err=%v", orgGroups.Total, err)
+	}
+	for _, g := range orgGroups.Items {
+		if g.System || strings.EqualFold(g.Name, "Domain Users") || strings.EqualFold(g.Name, "Domain Admins") || strings.EqualFold(g.Name, "DnsAdmins") {
+			t.Fatalf("expected built-in group excluded from organization scope, got %+v", g)
+		}
+	}
+	sysGroups, err := drv.ListGroups(ctx, directory.GroupQuery{Scope: directory.ObjectScopeSystem, All: true})
+	if err != nil || sysGroups.Total < 10 {
+		t.Fatalf("expected many built-in AD groups in system scope, got total=%d err=%v", sysGroups.Total, err)
 	}
 
 	// Verify SetPassword over LDAPS rotates unicodePwd (note: Samba AD's default

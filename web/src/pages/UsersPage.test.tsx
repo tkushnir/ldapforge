@@ -101,11 +101,11 @@ const sampleUsersPage: PageResult<User> = {
   total_pages: 1,
 };
 
-function renderUsersPage() {
+function renderUsersPage(initialEntry = '/users') {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
-      <MemoryRouter>
+      <MemoryRouter initialEntries={[initialEntry]}>
         <AuthProvider>
           <UsersPage />
         </AuthProvider>
@@ -119,7 +119,7 @@ describe('UsersPage', () => {
     vi.restoreAllMocks();
   });
 
-  it('shows POSIX column, POSIX filter, and Create User button when permitted', async () => {
+  it('defaults to organization scope, shows POSIX/status filters, and updates queries on filter change', async () => {
     const user = userEvent.setup();
     vi.spyOn(api, 'me').mockResolvedValue(makeMe({ posixEnabled: true, canCreate: true }));
     const listSpy = vi.spyOn(api, 'listUsers').mockResolvedValue(sampleUsersPage);
@@ -127,18 +127,37 @@ describe('UsersPage', () => {
     renderUsersPage();
 
     expect(await screen.findByText('alice')).toBeInTheDocument();
+    expect(listSpy).toHaveBeenCalledWith(expect.objectContaining({ scope: 'organization', status: '', page: 1 }));
     expect(screen.getByText('POSIX (UID/GID)')).toBeInTheDocument();
     expect(screen.getByText('10001 / 10001')).toBeInTheDocument();
     expect(within(screen.getByRole('table')).getByText('Locked')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /Create User/i })).toHaveAttribute('href', '/users/new');
 
     const selects = screen.getAllByRole('combobox');
-    expect(selects).toHaveLength(2);
-    await user.selectOptions(selects[1], 'with');
-
+    expect(selects).toHaveLength(3);
+    await user.selectOptions(selects[0], 'all');
     await waitFor(() => {
-      expect(listSpy).toHaveBeenCalledWith(expect.objectContaining({ posix: 'with', page: 1 }));
+      expect(listSpy).toHaveBeenCalledWith(expect.objectContaining({ scope: 'all', page: 1 }));
     });
+
+    await user.selectOptions(selects[2], 'with');
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenCalledWith(expect.objectContaining({ scope: 'all', posix: 'with', page: 1 }));
+    });
+  });
+
+  it('initializes status and scope filters from URL query parameters', async () => {
+    vi.spyOn(api, 'me').mockResolvedValue(makeMe({ posixEnabled: false, canCreate: true }));
+    const listSpy = vi.spyOn(api, 'listUsers').mockResolvedValue({
+      ...sampleUsersPage,
+      items: [{ ...sampleUsersPage.items[0], username: 'Guest', enabled: false, locked: false, system: true }],
+    });
+
+    renderUsersPage('/users?status=disabled&scope=system');
+
+    expect(await screen.findByText('Guest')).toBeInTheDocument();
+    expect(within(screen.getByRole('table')).getByText('Built-in')).toBeInTheDocument();
+    expect(listSpy).toHaveBeenCalledWith(expect.objectContaining({ scope: 'system', status: 'disabled' }));
   });
 
   it('hides POSIX column/filter and Create User button for read-only / non-POSIX roles', async () => {
@@ -150,6 +169,6 @@ describe('UsersPage', () => {
     expect(await screen.findByText('alice')).toBeInTheDocument();
     expect(screen.queryByText('POSIX (UID/GID)')).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /Create User/i })).not.toBeInTheDocument();
-    expect(screen.getAllByRole('combobox')).toHaveLength(1);
+    expect(screen.getAllByRole('combobox')).toHaveLength(2);
   });
 });

@@ -244,6 +244,9 @@ func (d *Driver) ListUsers(ctx context.Context, q directory.UserQuery) (*directo
 				continue
 			}
 		}
+		if !directory.MatchesObjectScope(q.Scope, u.System) {
+			continue
+		}
 		users = append(users, u)
 	}
 
@@ -727,7 +730,11 @@ func (d *Driver) ListGroups(ctx context.Context, q directory.GroupQuery) (*direc
 
 	groups := make([]directory.Group, 0, len(entries))
 	for _, e := range entries {
-		groups = append(groups, d.entryToGroup(e))
+		g := d.entryToGroup(e)
+		if !directory.MatchesObjectScope(q.Scope, g.System) {
+			continue
+		}
+		groups = append(groups, g)
 	}
 	sort.Slice(groups, func(i, j int) bool {
 		return strings.ToLower(groups[i].Name) < strings.ToLower(groups[j].Name)
@@ -1225,6 +1232,7 @@ func (d *Driver) entryToUser(e *ldap.Entry, groups []directory.GroupRef) directo
 		Enabled:         !disabled,
 		Locked:          locked,
 		Protected:       d.guard.IsProtected(e.DN, uid, ""),
+		System:          strings.EqualFold(e.DN, d.cfg.LDAP.BindDN),
 		Groups:          groups,
 	}
 
@@ -1274,6 +1282,7 @@ func (d *Driver) entryToGroup(e *ldap.Entry) directory.Group {
 		Description: e.GetAttributeValue("description"),
 		OU:          directory.ParentDN(e.DN),
 		Protected:   d.guard.IsProtected(e.DN, name, ""),
+		System:      strings.EqualFold(e.DN, d.cfg.LDAP.BindDN),
 		MemberCount: memberCount,
 	}
 	if v, err := strconv.ParseInt(e.GetAttributeValue("gidNumber"), 10, 64); err == nil {

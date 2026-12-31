@@ -28,7 +28,37 @@ type POSIXIDKind string
 const (
 	POSIXIDUID POSIXIDKind = "uid"
 	POSIXIDGID POSIXIDKind = "gid"
+
+	ObjectScopeAll          = "all"
+	ObjectScopeOrganization = "organization"
+	ObjectScopeSystem       = "system"
 )
+
+// NormalizeObjectScope normalizes user/group scope filter values to
+// "organization", "system", or "" (all objects).
+func NormalizeObjectScope(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case ObjectScopeOrganization, "org":
+		return ObjectScopeOrganization
+	case ObjectScopeSystem, "builtin":
+		return ObjectScopeSystem
+	default:
+		return ""
+	}
+}
+
+// MatchesObjectScope reports whether an object with the given system flag
+// matches the requested scope filter.
+func MatchesObjectScope(scope string, isSystem bool) bool {
+	switch NormalizeObjectScope(scope) {
+	case ObjectScopeOrganization:
+		return !isSystem
+	case ObjectScopeSystem:
+		return isSystem
+	default:
+		return true
+	}
+}
 
 // Capabilities communicates backend-specific features to the API and UI.
 type Capabilities struct {
@@ -101,6 +131,7 @@ type User struct {
 	AccountExpires     *time.Time `json:"account_expires,omitempty"`
 	ObjectSID          string     `json:"object_sid,omitempty"`
 	Protected          bool       `json:"protected"`
+	System             bool       `json:"system"`
 	Groups             []GroupRef `json:"groups,omitempty"`
 	POSIX              *POSIXUser `json:"posix,omitempty"`
 }
@@ -117,6 +148,7 @@ type Group struct {
 	NISDomain      string      `json:"nis_domain,omitempty"`
 	ObjectSID      string      `json:"object_sid,omitempty"`
 	Protected      bool        `json:"protected"`
+	System         bool        `json:"system"`
 	MemberCount    int         `json:"member_count"`
 	Members        []MemberRef `json:"members,omitempty"`
 }
@@ -145,6 +177,7 @@ type UserQuery struct {
 	BaseOU   string
 	Status   string // "", "enabled", "disabled", "locked"
 	POSIX    string // "", "with", "without"
+	Scope    string // "", "all", "organization", "system"
 	Page     int
 	PageSize int
 	All      bool // when true, return all matching items without slicing
@@ -154,6 +187,7 @@ type GroupQuery struct {
 	Search   string
 	BaseOU   string
 	Kind     string // "", "ad_group", "groupOfNames", "posixGroup"
+	Scope    string // "", "all", "organization", "system"
 	Page     int
 	PageSize int
 	All      bool // when true, return all matching items without slicing

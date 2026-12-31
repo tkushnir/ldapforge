@@ -28,12 +28,14 @@ func (s *Server) handleListGroups(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	page, _ := strconv.Atoi(q.Get("page"))
 	pageSize, _ := strconv.Atoi(q.Get("page_size"))
+	scopeFilter := directory.NormalizeObjectScope(q.Get("scope"))
 
 	start := time.Now()
 	res, err := s.driver.ListGroups(r.Context(), directory.GroupQuery{
 		Search: q.Get("search"),
 		BaseOU: strings.TrimSpace(q.Get("ou")),
 		Kind:   strings.TrimSpace(q.Get("kind")),
+		Scope:  scopeFilter,
 		All:    true,
 	})
 	s.metrics.ObserveLDAP(s.driver.Name(), "list_groups", err, time.Since(start))
@@ -45,6 +47,9 @@ func (s *Server) handleListGroups(w http.ResponseWriter, r *http.Request) {
 	onlyAssignable := q.Get("assignable") == "true"
 	views := make([]groupView, 0, len(res.Items))
 	for _, g := range res.Items {
+		if !directory.MatchesObjectScope(scopeFilter, g.System) {
+			continue
+		}
 		canManage := actor.Policy.CanManageGroupMembership("", g.DN, g.Name)
 		if onlyAssignable && !canManage {
 			continue

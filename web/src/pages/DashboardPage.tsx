@@ -10,28 +10,28 @@ export function DashboardPage() {
   const { me } = useAuth();
 
   const usersQ = useQuery({
-    queryKey: ['users', 'summary'],
-    queryFn: () => api.listUsers({ page: 1, page_size: 200 }),
+    queryKey: ['users', 'summary', 'organization'],
+    queryFn: () => api.listUsers({ scope: 'organization', page: 1, page_size: 200 }),
   });
   const needsExactStatusCounts = Boolean(usersQ.data && usersQ.data.total > usersQ.data.items.length);
   const enabledUsersQ = useQuery({
-    queryKey: ['users', 'summary', 'enabled'],
-    queryFn: () => api.listUsers({ status: 'enabled', page: 1, page_size: 1 }),
+    queryKey: ['users', 'summary', 'organization', 'enabled'],
+    queryFn: () => api.listUsers({ scope: 'organization', status: 'enabled', page: 1, page_size: 1 }),
     enabled: needsExactStatusCounts,
   });
   const disabledUsersQ = useQuery({
-    queryKey: ['users', 'summary', 'disabled'],
-    queryFn: () => api.listUsers({ status: 'disabled', page: 1, page_size: 1 }),
+    queryKey: ['users', 'summary', 'organization', 'disabled'],
+    queryFn: () => api.listUsers({ scope: 'organization', status: 'disabled', page: 1, page_size: 1 }),
     enabled: needsExactStatusCounts,
   });
   const lockedUsersQ = useQuery({
-    queryKey: ['users', 'summary', 'locked'],
-    queryFn: () => api.listUsers({ status: 'locked', page: 1, page_size: 1 }),
+    queryKey: ['users', 'summary', 'organization', 'locked'],
+    queryFn: () => api.listUsers({ scope: 'organization', status: 'locked', page: 1, page_size: 1 }),
     enabled: needsExactStatusCounts,
   });
   const groupsQ = useQuery({
-    queryKey: ['groups', 'summary'],
-    queryFn: () => api.listGroups({ page: 1, page_size: 1 }),
+    queryKey: ['groups', 'summary', 'organization'],
+    queryFn: () => api.listGroups({ scope: 'organization', page: 1, page_size: 1 }),
     enabled: hasCap(me?.policy, 'groups', 'read'),
   });
 
@@ -55,12 +55,12 @@ export function DashboardPage() {
     : '—';
 
   const cards = [
-    { label: t('dashboard.totalUsers'), value: usersQ.data?.total ?? '—', icon: Users, color: 'text-indigo-600 bg-indigo-50' },
-    { label: t('dashboard.enabledUsers'), value: enabledCount, icon: UserCheck, color: 'text-emerald-600 bg-emerald-50' },
-    { label: t('dashboard.disabledUsers'), value: disabledCount, icon: UserX, color: 'text-slate-600 bg-slate-100' },
-    { label: t('dashboard.lockedUsers'), value: lockedCount, icon: Lock, color: 'text-rose-600 bg-rose-50' },
+    { label: t('dashboard.totalUsers'), value: usersQ.data?.total ?? '—', icon: Users, color: 'text-indigo-600 bg-indigo-50', to: '/users' },
+    { label: t('dashboard.enabledUsers'), value: enabledCount, icon: UserCheck, color: 'text-emerald-600 bg-emerald-50', to: '/users?status=enabled' },
+    { label: t('dashboard.disabledUsers'), value: disabledCount, icon: UserX, color: 'text-slate-600 bg-slate-100', to: '/users?status=disabled' },
+    { label: t('dashboard.lockedUsers'), value: lockedCount, icon: Lock, color: 'text-rose-600 bg-rose-50', to: '/users?status=locked' },
     ...(hasCap(me.policy, 'groups', 'read')
-      ? [{ label: t('dashboard.totalGroups'), value: groupsQ.data?.total ?? '—', icon: UsersRound, color: 'text-violet-600 bg-violet-50' }]
+      ? [{ label: t('dashboard.totalGroups'), value: groupsQ.data?.total ?? '—', icon: UsersRound, color: 'text-violet-600 bg-violet-50', to: '/groups' }]
       : []),
   ];
 
@@ -95,15 +95,19 @@ export function DashboardPage() {
         {cards.map((c) => {
           const Icon = c.icon;
           return (
-            <div key={c.label} className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
+            <Link
+              key={c.label}
+              to={c.to}
+              className="group block rounded-xl border border-slate-200 bg-white p-5 shadow-2xs transition-all hover:border-indigo-300 hover:shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+            >
               <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-slate-500">{c.label}</span>
+                <span className="text-xs font-medium text-slate-500 group-hover:text-indigo-600 transition-colors">{c.label}</span>
                 <span className={`rounded-lg p-2 ${c.color}`}>
                   <Icon className="h-4 w-4" />
                 </span>
               </div>
               <div className="mt-3 text-2xl font-bold text-slate-900">{c.value}</div>
-            </div>
+            </Link>
           );
         })}
       </div>

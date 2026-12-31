@@ -127,3 +127,34 @@ func TestDriverRegistryAndNewDriver(t *testing.T) {
 		t.Fatalf("expected registered driver factory invoked, got err=%v", err)
 	}
 }
+
+func TestObjectScopeNormalizationAndMatching(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"", ""},
+		{"all", ""},
+		{"ALL", ""},
+		{"organization", ObjectScopeOrganization},
+		{" org ", ObjectScopeOrganization},
+		{"system", ObjectScopeSystem},
+		{"BUILTIN", ObjectScopeSystem},
+		{"unknown", ""},
+	}
+	for _, tc := range cases {
+		if got := NormalizeObjectScope(tc.raw); got != tc.want {
+			t.Fatalf("NormalizeObjectScope(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	if !MatchesObjectScope("organization", false) || MatchesObjectScope("organization", true) {
+		t.Fatal("organization scope must match only non-system objects")
+	}
+	if !MatchesObjectScope("system", true) || MatchesObjectScope("system", false) {
+		t.Fatal("system scope must match only system objects")
+	}
+	if !MatchesObjectScope("", false) || !MatchesObjectScope("", true) || !MatchesObjectScope("all", true) {
+		t.Fatal("all/empty scope must match both system and non-system objects")
+	}
+}

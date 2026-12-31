@@ -1,28 +1,54 @@
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { Search, UserPlus, Shield, Lock } from 'lucide-react';
-import { api, fieldAllowed, hasCap } from '../api/client';
+import { api, fieldAllowed, hasCap, ObjectScope } from '../api/client';
 import { useAuth } from '../auth/AuthContext';
 import { Pagination } from '../components/Pagination';
+
+function parseScope(raw: string | null): ObjectScope {
+  if (raw === 'all' || raw === 'system' || raw === 'organization') {
+    return raw;
+  }
+  return 'organization';
+}
 
 export function UsersPage() {
   const { t } = useTranslation();
   const { me } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [search, setSearch] = useState('');
-  const [status, setStatus] = useState('');
-  const [posix, setPosix] = useState('');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
+
+  const scope = parseScope(searchParams.get('scope'));
+  const status = searchParams.get('status') ?? '';
+  const posix = searchParams.get('posix') ?? '';
+
+  const updateParam = (key: string, value: string, defaultValue = '') => {
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (!value || value === defaultValue) {
+          next.delete(key);
+        } else {
+          next.set(key, value);
+        }
+        return next;
+      },
+      { replace: true },
+    );
+    setPage(1);
+  };
 
   const showPOSIX =
     Boolean(me?.capabilities.posix_enabled) &&
     (fieldAllowed(me?.policy.visible_fields, 'posix') || fieldAllowed(me?.policy.visible_fields, 'uidNumber'));
 
   const q = useQuery({
-    queryKey: ['users', { search, status, posix: showPOSIX ? posix : '', page, pageSize }],
-    queryFn: () => api.listUsers({ search, status, posix: showPOSIX ? posix : undefined, page, page_size: pageSize }),
+    queryKey: ['users', { search, scope, status, posix: showPOSIX ? posix : '', page, pageSize }],
+    queryFn: () => api.listUsers({ search, scope, status, posix: showPOSIX ? posix : undefined, page, page_size: pageSize }),
   });
 
   if (!me) return null;
@@ -59,11 +85,19 @@ export function UsersPage() {
           />
         </div>
         <select
+          aria-label={t('users.scopeOrganization')}
+          value={scope}
+          onChange={(e) => updateParam('scope', e.target.value, 'organization')}
+          className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 focus:border-indigo-500 focus:outline-none"
+        >
+          <option value="organization">{t('users.scopeOrganization')}</option>
+          <option value="all">{t('users.scopeAll')}</option>
+          <option value="system">{t('users.scopeSystem')}</option>
+        </select>
+        <select
+          aria-label={t('users.status')}
           value={status}
-          onChange={(e) => {
-            setStatus(e.target.value);
-            setPage(1);
-          }}
+          onChange={(e) => updateParam('status', e.target.value)}
           className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 focus:border-indigo-500 focus:outline-none"
         >
           <option value="">{t('users.statusAll')}</option>
@@ -73,11 +107,9 @@ export function UsersPage() {
         </select>
         {showPOSIX && (
           <select
+            aria-label={t('users.posixColumn')}
             value={posix}
-            onChange={(e) => {
-              setPosix(e.target.value);
-              setPage(1);
-            }}
+            onChange={(e) => updateParam('posix', e.target.value)}
             className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 focus:border-indigo-500 focus:outline-none"
           >
             <option value="">{t('users.posixAll')}</option>
@@ -165,6 +197,11 @@ export function UsersPage() {
                           <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-800 border border-amber-200">
                             <Shield className="h-3 w-3" />
                             {t('users.protected')}
+                          </span>
+                        )}
+                        {u.system && (
+                          <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600 border border-slate-200">
+                            {t('users.systemBadge')}
                           </span>
                         )}
                       </div>

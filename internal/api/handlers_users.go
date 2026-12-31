@@ -33,6 +33,7 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	if posixFilter != "" && !actor.Policy.IsFieldVisible("posix") && !actor.Policy.IsFieldVisible("uidNumber") {
 		posixFilter = ""
 	}
+	scopeFilter := directory.NormalizeObjectScope(q.Get("scope"))
 
 	// Fetch all matching users across baseOU (or BaseDN) and filter by RBAC OU scope
 	// before final pagination so directories with >200 users are never truncated.
@@ -42,6 +43,7 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 		BaseOU: baseOU,
 		Status: q.Get("status"),
 		POSIX:  posixFilter,
+		Scope:  scopeFilter,
 		All:    true,
 	})
 	s.metrics.ObserveLDAP(s.driver.Name(), "list_users", err, time.Since(start))
@@ -53,6 +55,9 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	visible := make([]directory.User, 0, len(allRes.Items))
 	for _, u := range allRes.Items {
 		if !actor.Policy.CanUser(config.ActionRead, u.DN) {
+			continue
+		}
+		if !directory.MatchesObjectScope(scopeFilter, u.System) {
 			continue
 		}
 		masked := maskUserFields(u, actor.Policy)

@@ -118,6 +118,7 @@ export interface User {
   account_expires?: string | null;
   object_sid?: string;
   protected: boolean;
+  system?: boolean;
   groups?: GroupRef[];
   posix?: POSIXUser | null;
 }
@@ -134,10 +135,13 @@ export interface Group {
   nis_domain?: string;
   object_sid?: string;
   protected: boolean;
+  system?: boolean;
   member_count: number;
   members?: MemberRef[];
   can_manage_members?: boolean;
 }
+
+export type ObjectScope = 'organization' | 'all' | 'system';
 
 export interface OUNode {
   dn: string;
@@ -251,12 +255,13 @@ export const api = {
   logout: () => apiFetch<{ status: string }>('/api/v1/auth/logout', { method: 'POST' }),
   me: () => apiFetch<MeResponse>('/api/v1/me'),
 
-  listUsers: (params: { search?: string; ou?: string; status?: string; posix?: string; page?: number; page_size?: number }) => {
+  listUsers: (params: { search?: string; ou?: string; status?: string; posix?: string; scope?: ObjectScope; page?: number; page_size?: number }) => {
     const sp = new URLSearchParams();
     if (params.search) sp.set('search', params.search);
     if (params.ou) sp.set('ou', params.ou);
     if (params.status) sp.set('status', params.status);
     if (params.posix) sp.set('posix', params.posix);
+    if (params.scope) sp.set('scope', params.scope);
     if (params.page) sp.set('page', String(params.page));
     if (params.page_size) sp.set('page_size', String(params.page_size));
     return apiFetch<PageResult<User>>(`/api/v1/users?${sp.toString()}`);
@@ -301,11 +306,12 @@ export const api = {
       { method: 'DELETE' },
     ),
 
-  listGroups: (params: { search?: string; ou?: string; kind?: string; assignable?: boolean; page?: number; page_size?: number }) => {
+  listGroups: (params: { search?: string; ou?: string; kind?: string; scope?: ObjectScope; assignable?: boolean; page?: number; page_size?: number }) => {
     const sp = new URLSearchParams();
     if (params.search) sp.set('search', params.search);
     if (params.ou) sp.set('ou', params.ou);
     if (params.kind) sp.set('kind', params.kind);
+    if (params.scope) sp.set('scope', params.scope);
     if (params.assignable) sp.set('assignable', 'true');
     if (params.page) sp.set('page', String(params.page));
     if (params.page_size) sp.set('page_size', String(params.page_size));

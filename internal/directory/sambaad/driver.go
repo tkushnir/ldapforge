@@ -245,9 +245,18 @@ func (d *Driver) userAttrs() []string {
 		"givenName", "sn", "mail", "telephoneNumber", "title", "department",
 		"company", "description", "userAccountControl", "msDS-User-Account-Control-Computed",
 		"lockoutTime", "pwdLastSet", "accountExpires", "objectSid", "memberOf",
+		"isCriticalSystemObject", "servicePrincipalName",
 	}
 	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 {
 		attrs = append(attrs, "uidNumber", "gidNumber", "unixHomeDirectory", "loginShell", "gecos", "msSFU30NisDomain")
+	}
+	return attrs
+}
+
+func (d *Driver) groupAttrs() []string {
+	attrs := []string{"dn", "cn", "sAMAccountName", "description", "member", "objectSid", "isCriticalSystemObject", "groupType"}
+	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 {
+		attrs = append(attrs, "gidNumber", "msSFU30NisDomain")
 	}
 	return attrs
 }
@@ -315,6 +324,9 @@ func (d *Driver) ListUsers(ctx context.Context, q directory.UserQuery) (*directo
 			if u.POSIX != nil {
 				continue
 			}
+		}
+		if !directory.MatchesObjectScope(q.Scope, u.System) {
+			continue
 		}
 		users = append(users, u)
 	}
@@ -878,12 +890,7 @@ func (d *Driver) ListGroups(ctx context.Context, q directory.GroupQuery) (*direc
 	}
 	filter += ")"
 
-	attrs := []string{"dn", "cn", "sAMAccountName", "description", "member", "objectSid"}
-	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 {
-		attrs = append(attrs, "gidNumber", "msSFU30NisDomain")
-	}
-
-	req := ldap.NewSearchRequest(base, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, 0, false, filter, attrs, nil)
+	req := ldap.NewSearchRequest(base, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, 0, false, filter, d.groupAttrs(), nil)
 	entries, err := d.cm.SearchPaged(c, req)
 	if err != nil {
 		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
@@ -894,7 +901,11 @@ func (d *Driver) ListGroups(ctx context.Context, q directory.GroupQuery) (*direc
 
 	groups := make([]directory.Group, 0, len(entries))
 	for _, e := range entries {
-		groups = append(groups, d.entryToGroup(e, false))
+		g := d.entryToGroup(e, false)
+		if !directory.MatchesObjectScope(q.Scope, g.System) {
+			continue
+		}
+		groups = append(groups, g)
 	}
 	sort.Slice(groups, func(i, j int) bool {
 		return strings.ToLower(groups[i].Name) < strings.ToLower(groups[j].Name)
@@ -921,11 +932,7 @@ func (d *Driver) GetGroup(ctx context.Context, dn string) (*directory.Group, err
 }
 
 func (d *Driver) getGroupOnConn(c *directory.Conn, dn string, enrichMembers bool) (*directory.Group, error) {
-	attrs := []string{"dn", "cn", "sAMAccountName", "description", "member", "objectSid"}
-	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 {
-		attrs = append(attrs, "gidNumber", "msSFU30NisDomain")
-	}
-	req := ldap.NewSearchRequest(dn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 10, false, "(objectClass=group)", attrs, nil)
+	req := ldap.NewSearchRequest(dn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 10, false, "(objectClass=group)", d.groupAttrs(), nil)
 	res, err := c.Search(req)
 	if err != nil {
 		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
@@ -1383,6 +1390,7 @@ func (d *Driver) entryToUser(e *ldap.Entry) directory.User {
 		AccountExpires:     FiletimeToTime(e.GetAttributeValue("accountExpires")),
 		ObjectSID:          sid,
 		Protected:          d.guard.IsProtected(e.DN, username, sid),
+		System:             IsSystemADUser(e.DN, username, sid, e.GetAttributeValue("isCriticalSystemObject"), e.GetAttributeValues("servicePrincipalName"), d.cfg.LDAP.BaseDN),
 		Groups:             groups,
 	}
 
@@ -1423,6 +1431,7 @@ func (d *Driver) entryToGroup(e *ldap.Entry, _ bool) directory.Group {
 		OU:             directory.ParentDN(e.DN),
 		ObjectSID:      sid,
 		Protected:      d.guard.IsProtected(e.DN, name, sid) || d.guard.IsProtected(e.DN, sam, sid),
+		System:         IsSystemADGroup(e.DN, name, sam, sid, e.GetAttributeValue("isCriticalSystemObject"), e.GetAttributeValue("groupType"), d.cfg.LDAP.BaseDN),
 		MemberCount:    len(e.GetAttributeValues("member")),
 	}
 	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 {

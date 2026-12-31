@@ -104,14 +104,18 @@ describe('apiFetch and api helpers', () => {
     }
   });
 
-  it('serializes query parameters for listUsers and checkPOSIXID', async () => {
+  it('serializes query parameters for listUsers, listGroups, and checkPOSIXID', async () => {
     fetchMock.mockResolvedValue(new Response(JSON.stringify({ items: [], total: 0, page: 1, page_size: 25, total_pages: 1 }), { status: 200 }));
 
-    await api.listUsers({ search: 'alice', status: 'enabled', posix: 'with', page: 2, page_size: 50 });
-    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/users?search=alice&status=enabled&posix=with&page=2&page_size=50');
+    await api.listUsers({ search: 'alice', status: 'enabled', posix: 'with', scope: 'organization', page: 2, page_size: 50 });
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/users?search=alice&status=enabled&posix=with&scope=organization&page=2&page_size=50');
+
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ items: [], total: 0, page: 1, page_size: 25, total_pages: 1 }), { status: 200 }));
+    await api.listGroups({ search: 'it', scope: 'system', kind: 'posixGroup' });
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/groups?search=it&kind=posixGroup&scope=system');
 
     fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ type: 'gid', id: 10001, unique: true }), { status: 200 }));
     await api.checkPOSIXID('gid', 10001, 'dn-id');
-    expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/posix/check-id?type=gid&id=10001&exclude_id=dn-id');
+    expect(fetchMock.mock.calls[2][0]).toBe('/api/v1/posix/check-id?type=gid&id=10001&exclude_id=dn-id');
   });
 });

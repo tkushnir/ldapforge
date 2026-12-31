@@ -612,6 +612,81 @@ func TestAPIUserGroupOUPOSIXAndRBACEndpoints(t *testing.T) {
 	}
 }
 
+func TestAPIScopeFilteringUsersAndGroups(t *testing.T) {
+	var auditBuf bytes.Buffer
+	ts, drv := newTestServer(t, &auditBuf)
+
+	drv.users["cn=administrator,cn=users,dc=lab,dc=local"] = directory.User{
+		DN:        "CN=Administrator,CN=Users,DC=lab,DC=local",
+		ID:        directory.EncodeDN("CN=Administrator,CN=Users,DC=lab,DC=local"),
+		Username:  "Administrator",
+		OU:        "CN=Users,DC=lab,DC=local",
+		Enabled:   true,
+		Protected: true,
+		System:    true,
+	}
+	drv.groups["cn=domain users,cn=users,dc=lab,dc=local"] = directory.Group{
+		DN:        "CN=Domain Users,CN=Users,DC=lab,DC=local",
+		ID:        directory.EncodeDN("CN=Domain Users,CN=Users,DC=lab,DC=local"),
+		Name:      "Domain Users",
+		Kind:      "ad_group",
+		OU:        "CN=Users,DC=lab,DC=local",
+		Protected: true,
+		System:    true,
+	}
+
+	admCookies, admCSRF := loginAs(t, ts.URL, "admin")
+
+	// Organization scope excludes system objects; system scope returns only system objects.
+	r := doReq(t, http.MethodGet, ts.URL+"/api/v1/users?scope=organization", admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on users?scope=organization, got %d", r.StatusCode)
+	}
+	var orgUsers directory.PageResult[directory.User]
+	_ = json.NewDecoder(r.Body).Decode(&orgUsers)
+	r.Body.Close()
+	for _, u := range orgUsers.Items {
+		if u.System {
+			t.Fatalf("expected no system users in organization scope, got %+v", u)
+		}
+	}
+
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/users?scope=system", admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on users?scope=system, got %d", r.StatusCode)
+	}
+	var sysUsers directory.PageResult[directory.User]
+	_ = json.NewDecoder(r.Body).Decode(&sysUsers)
+	r.Body.Close()
+	if sysUsers.Total != 1 || sysUsers.Items[0].Username != "Administrator" {
+		t.Fatalf("expected only Administrator in system users scope, got %+v", sysUsers)
+	}
+
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/groups?scope=organization", admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on groups?scope=organization, got %d", r.StatusCode)
+	}
+	var orgGroups directory.PageResult[directory.Group]
+	_ = json.NewDecoder(r.Body).Decode(&orgGroups)
+	r.Body.Close()
+	for _, g := range orgGroups.Items {
+		if g.System {
+			t.Fatalf("expected no system groups in organization scope, got %+v", g)
+		}
+	}
+
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/groups?scope=system", admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on groups?scope=system, got %d", r.StatusCode)
+	}
+	var sysGroups directory.PageResult[directory.Group]
+	_ = json.NewDecoder(r.Body).Decode(&sysGroups)
+	r.Body.Close()
+	if sysGroups.Total != 1 || sysGroups.Items[0].Name != "Domain Users" {
+		t.Fatalf("expected only Domain Users in system groups scope, got %+v", sysGroups)
+	}
+}
+
 func TestAPIWriteDirErrorMappingAndSPARouting(t *testing.T) {
 	cases := []struct {
 		name       string

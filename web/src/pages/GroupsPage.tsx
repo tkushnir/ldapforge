@@ -1,21 +1,48 @@
 import React, { useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { Search, Plus, Shield, UsersRound, X, Sparkles } from 'lucide-react';
-import { api, APIError, hasCap } from '../api/client';
+import { api, APIError, hasCap, ObjectScope } from '../api/client';
 import { useAuth } from '../auth/AuthContext';
 import { Pagination } from '../components/Pagination';
+
+function parseScope(raw: string | null): ObjectScope {
+  if (raw === 'all' || raw === 'system' || raw === 'organization') {
+    return raw;
+  }
+  return 'organization';
+}
 
 export function GroupsPage() {
   const { t } = useTranslation();
   const { me } = useAuth();
   const qc = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
   const [modalOpen, setModalOpen] = useState(false);
+
+  const scope = parseScope(searchParams.get('scope'));
+  const kindFilter = searchParams.get('kind') ?? '';
+
+  const updateParam = (key: string, value: string, defaultValue = '') => {
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (!value || value === defaultValue) {
+          next.delete(key);
+        } else {
+          next.set(key, value);
+        }
+        return next;
+      },
+      { replace: true },
+    );
+    setPage(1);
+  };
 
   const [name, setName] = useState('');
   const [desc, setDesc] = useState('');
@@ -26,8 +53,15 @@ export function GroupsPage() {
   const [submitting, setSubmitting] = useState(false);
 
   const q = useQuery({
-    queryKey: ['groups', { search, page, pageSize }],
-    queryFn: () => api.listGroups({ search, page, page_size: pageSize }),
+    queryKey: ['groups', { search, scope, kind: kindFilter, page, pageSize }],
+    queryFn: () =>
+      api.listGroups({
+        search,
+        scope,
+        kind: kindFilter || undefined,
+        page,
+        page_size: pageSize,
+      }),
   });
 
   if (!me) return null;
@@ -74,8 +108,8 @@ export function GroupsPage() {
         )}
       </div>
 
-      <div className="rounded-xl border border-slate-200 bg-white p-3 shadow-2xs">
-        <div className="relative max-w-md">
+      <div className="flex flex-wrap gap-3 rounded-xl border border-slate-200 bg-white p-3 shadow-2xs">
+        <div className="relative flex-1 min-w-60">
           <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
           <input
             type="text"
@@ -85,9 +119,34 @@ export function GroupsPage() {
               setPage(1);
             }}
             placeholder={t('groups.searchPlaceholder')}
-            className="w-full rounded-lg border border-slate-300 py-2 pl-9 pr-3 text-sm focus:border-indigo-500 focus:outline-none"
+            className="w-full rounded-lg border border-slate-300 py-2 pl-9 pr-3 text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-100"
           />
         </div>
+        <select
+          aria-label={t('groups.scopeOrganization')}
+          value={scope}
+          onChange={(e) => updateParam('scope', e.target.value, 'organization')}
+          className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 focus:border-indigo-500 focus:outline-none"
+        >
+          <option value="organization">{t('groups.scopeOrganization')}</option>
+          <option value="all">{t('groups.scopeAll')}</option>
+          <option value="system">{t('groups.scopeSystem')}</option>
+        </select>
+        {me.capabilities.group_kinds.length > 1 && (
+          <select
+            aria-label={t('groups.kind')}
+            value={kindFilter}
+            onChange={(e) => updateParam('kind', e.target.value)}
+            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 focus:border-indigo-500 focus:outline-none"
+          >
+            <option value="">{t('groups.kindAll')}</option>
+            {me.capabilities.group_kinds.map((k) => (
+              <option key={k} value={k}>
+                {k}
+              </option>
+            ))}
+          </select>
+        )}
       </div>
 
       <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
@@ -129,6 +188,11 @@ export function GroupsPage() {
                         {g.protected && (
                           <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-50 px-2 py-0.5 text-[11px] text-amber-800 border border-amber-200">
                             <Shield className="h-2.5 w-2.5" /> {t('users.protected')}
+                          </span>
+                        )}
+                        {g.system && (
+                          <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 border border-slate-200">
+                            {t('groups.systemBadge')}
                           </span>
                         )}
                       </div>
