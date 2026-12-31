@@ -29,7 +29,7 @@
     "ouTree": "Дерево OU",
     "roles": "Роли и YAML",
     "operatorMode": "Режим оператора",
-    "treeMode": "Полное дерево"
+    "treeMode": "Режим каталога"
   },
   "login": {
     "title": "Вход в LDAPForge",

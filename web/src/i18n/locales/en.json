@@ -29,7 +29,7 @@
     "ouTree": "OU Tree",
     "roles": "Roles & YAML",
     "operatorMode": "Operator Mode",
-    "treeMode": "Full Tree Mode"
+    "treeMode": "Directory Mode"
   },
   "login": {
     "title": "Sign in to LDAPForge",
