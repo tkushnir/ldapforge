@@ -91,6 +91,8 @@
     "middleName": "Отчество",
     "sn": "Фамилия",
     "mail": "E-mail",
+    "otherMailbox": "Дополнительный e-mail",
+    "invalidEmail": "Поле «{{field}}» должно содержать корректный адрес e-mail",
     "telephone": "Телефон",
     "mobile": "Мобильный телефон",
     "titleField": "Должность",

@@ -247,7 +247,7 @@ func DefaultRoles(adminGroups, helpdeskGroups, readonlyGroups []string, defaultU
 			Fields: RoleFields{
 				Users: FieldPolicy{
 					Visible:  []string{"*"},
-					Editable: []string{"cn", "name", "displayName", "givenName", "middleName", "sn", "mail", "telephoneNumber", "mobile", "title", "department", "company", "l", "telegram", "description"},
+					Editable: []string{"cn", "name", "displayName", "givenName", "middleName", "sn", "mail", "otherMailbox", "telephoneNumber", "mobile", "title", "department", "company", "l", "telegram", "description"},
 				},
 			},
 		})

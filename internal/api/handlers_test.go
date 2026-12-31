@@ -879,6 +879,7 @@ func TestAPIWriteDirErrorMappingAndSPARouting(t *testing.T) {
 		{"tls required", directory.ErrTLSRequired, http.StatusPreconditionFailed, "tls_required"},
 		{"password policy", directory.ErrPasswordPolicy, http.StatusUnprocessableEntity, "password_policy"},
 		{"not empty", directory.ErrNotEmpty, http.StatusConflict, "ou_not_empty"},
+		{"invalid email", directory.ErrInvalidEmail, http.StatusBadRequest, "invalid_email"},
 		{"unsupported", directory.ErrUnsupported, http.StatusNotImplemented, "unsupported"},
 		{"generic", errors.New("boom"), http.StatusInternalServerError, "directory_error"},
 	}
@@ -947,27 +948,37 @@ func TestAPIProfileFieldsAndTelegramRBAC(t *testing.T) {
 	}
 	var meResp struct {
 		Capabilities struct {
-			SupportsTelegram bool `json:"supports_telegram"`
+			SupportsTelegram     bool `json:"supports_telegram"`
+			SupportsOtherMailbox bool `json:"supports_other_mailbox"`
 		} `json:"capabilities"`
+		UI struct {
+			Fields map[string]struct {
+				Label map[string]string `json:"label"`
+			} `json:"fields"`
+		} `json:"ui"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&meResp)
 	r.Body.Close()
-	if !drv.schemaRefreshed || !meResp.Capabilities.SupportsTelegram {
-		t.Fatalf("expected schema refreshed and supports_telegram=true, got refreshed=%v caps=%+v", drv.schemaRefreshed, meResp.Capabilities)
+	if !drv.schemaRefreshed || !meResp.Capabilities.SupportsTelegram || !meResp.Capabilities.SupportsOtherMailbox {
+		t.Fatalf("expected schema refreshed and supports_telegram/supports_other_mailbox=true, got refreshed=%v caps=%+v", drv.schemaRefreshed, meResp.Capabilities)
+	}
+	if len(meResp.UI.Fields) != 0 {
+		t.Fatalf("expected empty ui.fields when no custom labels configured, got %+v", meResp.UI.Fields)
 	}
 
-	// Admin creates user with name (cn), middle_name, mobile, company, l, telegram, gecos.
+	// Admin creates user with name (cn), middle_name, other_mailbox, mobile, company, l, telegram, gecos.
 	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/users", admCookies, admCSRF, map[string]any{
-		"username":     "contactuser",
-		"name":         "Contact User CN",
-		"display_name": "Contact User",
-		"middle_name":  "Sergeevich",
-		"mobile":       "+1-555-7777",
-		"company":      "Acme",
-		"l":            "Berlin",
-		"telegram":     "@contactuser",
-		"posix":        map[string]any{"gecos": "Contact User"},
-		"target_ou":    "OU=Employees,DC=lab,DC=local",
+		"username":      "contactuser",
+		"name":          "Contact User CN",
+		"display_name":  "Contact User",
+		"middle_name":   "Sergeevich",
+		"other_mailbox": "contact.alt@example.com",
+		"mobile":        "+1-555-7777",
+		"company":       "Acme",
+		"l":             "Berlin",
+		"telegram":      "@contactuser",
+		"posix":         map[string]any{"gecos": "Contact User"},
+		"target_ou":     "OU=Employees,DC=lab,DC=local",
 	})
 	if r.StatusCode != http.StatusCreated {
 		raw, _ := io.ReadAll(r.Body)
@@ -977,8 +988,24 @@ func TestAPIProfileFieldsAndTelegramRBAC(t *testing.T) {
 	var created directory.User
 	_ = json.NewDecoder(r.Body).Decode(&created)
 	r.Body.Close()
-	if created.CN != "Contact User CN" || created.MiddleName != "Sergeevich" || created.Mobile != "+1-555-7777" || created.Company != "Acme" || created.Locality != "Berlin" || created.Telegram != "@contactuser" || created.POSIX == nil || created.POSIX.Gecos != "Contact User" {
+	if created.CN != "Contact User CN" || created.MiddleName != "Sergeevich" || created.OtherMailbox != "contact.alt@example.com" || created.Mobile != "+1-555-7777" || created.Company != "Acme" || created.Locality != "Berlin" || created.Telegram != "@contactuser" || created.POSIX == nil || created.POSIX.Gecos != "Contact User" {
 		t.Fatalf("unexpected created user fields: %+v", created)
+	}
+
+	// Invalid other_mailbox returns 400 Bad Request on Create and Update.
+	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/users", admCookies, admCSRF, map[string]any{
+		"username":      "badmailuser",
+		"other_mailbox": "user@localhost",
+		"target_ou":     "OU=Employees,DC=lab,DC=local",
+	})
+	r.Body.Close()
+	if r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid other_mailbox on create, got %d", r.StatusCode)
+	}
+	r = doReq(t, http.MethodPatch, ts.URL+"/api/v1/users/"+created.ID, admCookies, admCSRF, map[string]any{"other_mailbox": "not-an-email"})
+	r.Body.Close()
+	if r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid other_mailbox on update, got %d", r.StatusCode)
 	}
 
 	// Empty cn and non-ASCII gecos return 400 Bad Request.
@@ -993,15 +1020,16 @@ func TestAPIProfileFieldsAndTelegramRBAC(t *testing.T) {
 		t.Fatalf("expected 400 for non-ASCII gecos, got %d", r.StatusCode)
 	}
 
-	// Admin updates name (cn rename), middle_name, mobile, company, l, telegram, clear_gecos.
+	// Admin updates name (cn rename), middle_name, other_mailbox, mobile, company, l, telegram, clear_gecos.
 	r = doReq(t, http.MethodPatch, ts.URL+"/api/v1/users/"+created.ID, admCookies, admCSRF, map[string]any{
-		"name":        "Contact User Renamed",
-		"middle_name": "Petrovich",
-		"mobile":      "+1-555-8888",
-		"company":     "Acme Inc",
-		"l":           "Munich",
-		"telegram":    "@contact_new",
-		"posix":       map[string]any{"clear_gecos": true},
+		"name":          "Contact User Renamed",
+		"middle_name":   "Petrovich",
+		"other_mailbox": "contact.new@example.org",
+		"mobile":        "+1-555-8888",
+		"company":       "Acme Inc",
+		"l":             "Munich",
+		"telegram":      "@contact_new",
+		"posix":         map[string]any{"clear_gecos": true},
 	})
 	if r.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(r.Body)
@@ -1011,11 +1039,11 @@ func TestAPIProfileFieldsAndTelegramRBAC(t *testing.T) {
 	var updated directory.User
 	_ = json.NewDecoder(r.Body).Decode(&updated)
 	r.Body.Close()
-	if updated.CN != "Contact User Renamed" || updated.ID == created.ID || updated.MiddleName != "Petrovich" || updated.Mobile != "+1-555-8888" || updated.Company != "Acme Inc" || updated.Locality != "Munich" || updated.Telegram != "@contact_new" || updated.POSIX == nil || updated.POSIX.Gecos != "" {
+	if updated.CN != "Contact User Renamed" || updated.ID == created.ID || updated.MiddleName != "Petrovich" || updated.OtherMailbox != "contact.new@example.org" || updated.Mobile != "+1-555-8888" || updated.Company != "Acme Inc" || updated.Locality != "Munich" || updated.Telegram != "@contact_new" || updated.POSIX == nil || updated.POSIX.Gecos != "" {
 		t.Fatalf("unexpected updated user fields: %+v", updated)
 	}
 
-	// HR operator whose role only lists displayName/mail/department must see masked cn/middleName/mobile/company/l/telegram and get 403 editing them.
+	// HR operator whose role only lists displayName/mail/department must see masked cn/middleName/otherMailbox/mobile/company/l/telegram and get 403 editing them.
 	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/users/"+updated.ID, opCookies, opCSRF, nil)
 	if r.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 GET user as hrop, got %d", r.StatusCode)
@@ -1023,13 +1051,14 @@ func TestAPIProfileFieldsAndTelegramRBAC(t *testing.T) {
 	var masked directory.User
 	_ = json.NewDecoder(r.Body).Decode(&masked)
 	r.Body.Close()
-	if masked.CN != "" || masked.MiddleName != "" || masked.Mobile != "" || masked.Company != "" || masked.Locality != "" || masked.Telegram != "" {
+	if masked.CN != "" || masked.MiddleName != "" || masked.OtherMailbox != "" || masked.Mobile != "" || masked.Company != "" || masked.Locality != "" || masked.Telegram != "" {
 		t.Fatalf("expected restricted fields masked for hrop, got %+v", masked)
 	}
 
 	for _, body := range []map[string]any{
 		{"cn": "Blocked Name"},
 		{"middle_name": "Blocked"},
+		{"other_mailbox": "blocked@example.com"},
 		{"mobile": "+1-000"},
 		{"l": "Paris"},
 		{"telegram": "@blocked"},
@@ -1039,5 +1068,74 @@ func TestAPIProfileFieldsAndTelegramRBAC(t *testing.T) {
 		if r.StatusCode != http.StatusForbidden {
 			t.Fatalf("expected 403 editing restricted field %v as hrop, got %d", body, r.StatusCode)
 		}
+	}
+}
+
+func TestAPIMeExposesLocalizedOtherMailboxLabel(t *testing.T) {
+	roles := config.DefaultRoles([]string{"LDAPForge-Admins"}, nil, nil, "OU=Users,DC=lab,DC=local", "OU=Groups,DC=lab,DC=local")
+	cfg := &config.Config{
+		LDAP: config.LDAPConfig{Driver: config.DriverSambaAD, BaseDN: "DC=lab,DC=local"},
+		UI: config.UIConfig{
+			Fields: config.UIFieldsConfig{
+				OtherMailbox: config.FieldDisplayConfig{
+					Label: config.LocalizedString{
+						Default: "Secondary Email",
+						Locales: map[string]string{
+							"en": "Personal Email",
+							"ru": "Личный e-mail",
+						},
+					},
+				},
+			},
+		},
+		Auth: config.AuthConfig{
+			SessionSecret: "0123456789abcdef0123456789abcdef",
+			SessionTTL:    time.Hour,
+			CookieName:    "ldapforge_session",
+			LDAPEnabled:   true,
+		},
+		Roles: roles,
+	}
+	sm, err := auth.NewSessionManager(cfg.Auth.SessionSecret, cfg.Auth.CookieName, false, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lim := auth.NewLoginLimiter(100, 100)
+	defer lim.Close()
+	slogger := slog.New(slog.DiscardHandler)
+	srv := NewServer(Dependencies{
+		Config:   cfg,
+		Driver:   &mockDriver{users: map[string]directory.User{}, groups: map[string]directory.Group{}},
+		RBAC:     rbac.NewEngine(roles),
+		Sessions: sm,
+		Limiter:  lim,
+		Audit:    audit.NewLogger(slogger),
+		Metrics:  metrics.New(),
+		Logger:   slogger,
+		Version:  "test",
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	cookies, csrf := loginAs(t, ts.URL, "admin")
+	r := doReq(t, http.MethodGet, ts.URL+"/api/v1/me", cookies, csrf, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/me failed: %d", r.StatusCode)
+	}
+	var resp struct {
+		UI struct {
+			Fields struct {
+				OtherMailbox struct {
+					Label map[string]string `json:"label"`
+				} `json:"other_mailbox"`
+			} `json:"fields"`
+		} `json:"ui"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&resp)
+	r.Body.Close()
+
+	lbl := resp.UI.Fields.OtherMailbox.Label
+	if lbl["default"] != "Secondary Email" || lbl["en"] != "Personal Email" || lbl["ru"] != "Личный e-mail" {
+		t.Fatalf("unexpected ui.fields.other_mailbox.label: %+v", lbl)
 	}
 }

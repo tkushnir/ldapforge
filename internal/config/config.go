@@ -3,13 +3,17 @@ package config
 import (
 	"bytes"
 	"crypto/x509"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -33,6 +37,7 @@ type Config struct {
 	LDAP       LDAPConfig       `yaml:"ldap"`
 	POSIX      POSIXConfig      `yaml:"posix"`
 	Avatar     AvatarConfig     `yaml:"avatar"`
+	UI         UIConfig         `yaml:"ui"`
 	Guardrails GuardrailsConfig `yaml:"guardrails"`
 	Auth       AuthConfig       `yaml:"auth"`
 	RolesFile  string           `yaml:"roles_file"`
@@ -114,6 +119,29 @@ type AvatarConfig struct {
 	MaxBytes  int `yaml:"max_bytes"`
 }
 
+// UIConfig holds presentation customization for the web UI.
+type UIConfig struct {
+	Fields UIFieldsConfig `yaml:"fields"`
+}
+
+// UIFieldsConfig holds per-attribute UI presentation overrides.
+type UIFieldsConfig struct {
+	OtherMailbox FieldDisplayConfig `yaml:"other_mailbox"`
+}
+
+// FieldDisplayConfig configures display metadata for a user attribute in the UI.
+type FieldDisplayConfig struct {
+	Label LocalizedString `yaml:"label"`
+}
+
+// LocalizedString supports either a single string (used as the default across
+// all UI locales) or a map of language codes to localized strings
+// (e.g. {"en": "Personal Email", "ru": "Личный e-mail"}).
+type LocalizedString struct {
+	Default string
+	Locales map[string]string
+}
+
 type AuthConfig struct {
 	SessionSecret string          `yaml:"session_secret"`
 	SessionTTL    time.Duration   `yaml:"session_ttl"`
@@ -140,6 +168,152 @@ type OIDCConfig struct {
 type RateLimitConfig struct {
 	RequestsPerMinute float64 `yaml:"requests_per_minute"`
 	Burst             int     `yaml:"burst"`
+}
+
+// UnmarshalYAML decodes either a plain YAML scalar string or a locale mapping.
+func (l *LocalizedString) UnmarshalYAML(value *yaml.Node) error {
+	switch value.Kind {
+	case yaml.ScalarNode:
+		if value.Tag == "!!null" {
+			*l = LocalizedString{}
+			return nil
+		}
+		var s string
+		if err := value.Decode(&s); err != nil {
+			return fmt.Errorf("decode localized label string: %w", err)
+		}
+		*l = LocalizedString{Default: strings.TrimSpace(s)}
+		return nil
+	case yaml.MappingNode:
+		var raw map[string]string
+		if err := value.Decode(&raw); err != nil {
+			return fmt.Errorf("decode localized label map: %w", err)
+		}
+		return l.setFromMap(raw)
+	default:
+		return errors.New("localized label must be a string or a language map (e.g. {en: ..., ru: ...})")
+	}
+}
+
+// SetFromEnv parses an environment override as either a plain string or a JSON object map.
+func (l *LocalizedString) SetFromEnv(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		*l = LocalizedString{}
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
+		var m map[string]string
+		if err := json.Unmarshal([]byte(trimmed), &m); err != nil {
+			return fmt.Errorf("parse JSON locale map: %w", err)
+		}
+		return l.setFromMap(m)
+	}
+	*l = LocalizedString{Default: trimmed}
+	return nil
+}
+
+// ToMap returns a JSON-ready locale map (with key "default" when a fallback string is set),
+// or nil when no custom label is configured.
+func (l *LocalizedString) ToMap() map[string]string {
+	if l == nil {
+		return nil
+	}
+	n := len(l.Locales)
+	if l.Default != "" {
+		n++
+	}
+	if n == 0 {
+		return nil
+	}
+	out := make(map[string]string, n)
+	maps.Copy(out, l.Locales)
+	if l.Default != "" {
+		out["default"] = l.Default
+	}
+	return out
+}
+
+// Validate checks locale keys and label text for invalid characters or excessive length.
+func (l *LocalizedString) Validate() error {
+	if l == nil {
+		return nil
+	}
+	if err := validateLabelText(l.Default); err != nil {
+		return err
+	}
+	for k, v := range l.Locales {
+		if !isValidLocaleKey(k) {
+			return fmt.Errorf("invalid locale key %q", k)
+		}
+		if err := validateLabelText(v); err != nil {
+			return fmt.Errorf("locale %q: %w", k, err)
+		}
+	}
+	return nil
+}
+
+func (l *LocalizedString) setFromMap(raw map[string]string) error {
+	*l = LocalizedString{}
+	for k, v := range raw {
+		key := normalizeLocaleKey(k)
+		if key == "" {
+			return errors.New("localized label map contains an empty language key")
+		}
+		val := strings.TrimSpace(v)
+		if val == "" {
+			continue
+		}
+		if key == "default" {
+			l.Default = val
+			continue
+		}
+		if l.Locales == nil {
+			l.Locales = make(map[string]string, len(raw))
+		}
+		l.Locales[key] = val
+	}
+	return nil
+}
+
+func normalizeLocaleKey(k string) string {
+	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(k)), "_", "-")
+}
+
+func isValidLocaleKey(k string) bool {
+	if len(k) < 2 || len(k) > 16 {
+		return false
+	}
+	for i := range len(k) {
+		ch := k[i]
+		isLetter := ch >= 'a' && ch <= 'z'
+		isDigit := ch >= '0' && ch <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit && ch != '-' {
+			return false
+		}
+		if ch == '-' && (i == len(k)-1 || k[i-1] == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func validateLabelText(val string) error {
+	if val == "" {
+		return nil
+	}
+	if utf8.RuneCountInString(val) > 128 {
+		return errors.New("label must be at most 128 characters")
+	}
+	for _, r := range val {
+		if r < 0x20 || r == 0x7f {
+			return errors.New("label must not contain control characters")
+		}
+	}
+	return nil
 }
 
 // Load reads configuration from optional configFile, optional rolesFile, and environment variables.
@@ -384,6 +558,12 @@ func applyEnvOverrides(cfg *Config) error {
 		cfg.Avatar.MaxBytes = n
 	}
 
+	if v, ok := os.LookupEnv("UI_OTHER_MAILBOX_LABEL"); ok {
+		if err := cfg.UI.Fields.OtherMailbox.Label.SetFromEnv(v); err != nil {
+			return fmt.Errorf("invalid UI_OTHER_MAILBOX_LABEL: %w", err)
+		}
+	}
+
 	setCSV(&cfg.Guardrails.ProtectedObjects, "PROTECTED_OBJECTS")
 	setStr(&cfg.Guardrails.ArchiveOU, "ARCHIVE_OU")
 	if v, ok := os.LookupEnv("PASSWORD_MIN_LENGTH"); ok && v != "" {
@@ -538,6 +718,11 @@ func (c *Config) Validate() error {
 	}
 	if c.Avatar.MaxBytes < 8192 || c.Avatar.MaxBytes > 2*1024*1024 {
 		errs = append(errs, fmt.Sprintf("avatar.max_bytes must be between 8192 and 2097152, got %d", c.Avatar.MaxBytes))
+	}
+
+	// UI customization
+	if err := c.UI.Fields.OtherMailbox.Label.Validate(); err != nil {
+		errs = append(errs, "ui.fields.other_mailbox.label: "+err.Error())
 	}
 
 	// Auth

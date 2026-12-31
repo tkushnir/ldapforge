@@ -1032,25 +1032,51 @@ func TestSambaADProfileFieldsAndTelegramSchema(t *testing.T) {
 
 	drv := newMockDriver(t, []string{dc.URL()}, config.FailoverModePriority)
 	drv.RefreshSchema(ctx)
-	if drv.Capabilities().SupportsTelegram || !drv.Capabilities().SupportsMiddleName {
+	if drv.Capabilities().SupportsTelegram || !drv.Capabilities().SupportsMiddleName || !drv.Capabilities().SupportsOtherMailbox {
 		t.Fatalf("unexpected capabilities: %+v", drv.Capabilities())
 	}
 
 	u, err := drv.CreateUser(ctx, directory.CreateUserInput{
-		Username:    "profile1",
-		Name:        "Profile One CN",
-		DisplayName: "Profile One",
-		MiddleName:  "Ivanovich",
-		Mobile:      "+1-555-0100",
-		Company:     "Acme Corp",
-		Locality:    "Berlin",
-		POSIX:       &directory.POSIXUser{Gecos: "Profile One"},
+		Username:     "profile1",
+		Name:         "Profile One CN",
+		DisplayName:  "Profile One",
+		MiddleName:   "Ivanovich",
+		Email:        "profile1@lab.local",
+		OtherMailbox: "personal.profile1@example.com",
+		Mobile:       "+1-555-0100",
+		Company:      "Acme Corp",
+		Locality:     "Berlin",
+		POSIX:        &directory.POSIXUser{Gecos: "Profile One"},
 	})
 	if err != nil {
 		t.Fatalf("CreateUser without telegram failed: %v", err)
 	}
-	if u.CN != "Profile One CN" || u.MiddleName != "Ivanovich" || u.Mobile != "+1-555-0100" || u.Company != "Acme Corp" || u.Locality != "Berlin" || u.POSIX == nil || u.POSIX.Gecos != "Profile One" {
-		t.Fatalf("expected cn/middleName/mobile/company/l/gecos persisted, got %+v", u)
+	if u.CN != "Profile One CN" || u.MiddleName != "Ivanovich" || u.OtherMailbox != "personal.profile1@example.com" || u.Mobile != "+1-555-0100" || u.Company != "Acme Corp" || u.Locality != "Berlin" || u.POSIX == nil || u.POSIX.Gecos != "Profile One" {
+		t.Fatalf("expected cn/middleName/otherMailbox/mobile/company/l/gecos persisted, got %+v", u)
+	}
+
+	// Search by otherMailbox substring finds the created user.
+	dc.mu.Lock()
+	if e, ok := dc.entries[strings.ToLower(u.DN)]; ok {
+		e.Attrs["objectCategory"] = []string{"person"}
+		dc.entries[strings.ToLower(u.DN)] = e
+	}
+	dc.mu.Unlock()
+	found, err := drv.ListUsers(ctx, directory.UserQuery{Search: "personal.profile1", All: true})
+	if err != nil || found.Total != 1 || found.Items[0].OtherMailbox != "personal.profile1@example.com" {
+		t.Fatalf("expected ListUsers search by otherMailbox to find user, got %+v (err=%v)", found, err)
+	}
+
+	// Invalid email for otherMailbox is rejected on CreateUser and UpdateUser.
+	if _, err := drv.CreateUser(ctx, directory.CreateUserInput{
+		Username:     "badmailbox",
+		OtherMailbox: "not-valid@localhost",
+	}); !errors.Is(err, directory.ErrInvalidEmail) {
+		t.Fatalf("expected ErrInvalidEmail on CreateUser, got %v", err)
+	}
+	badMail := "invalid-email"
+	if _, err := drv.UpdateUser(ctx, u.DN, directory.UpdateUserInput{OtherMailbox: &badMail}); !errors.Is(err, directory.ErrInvalidEmail) {
+		t.Fatalf("expected ErrInvalidEmail on UpdateUser, got %v", err)
 	}
 
 	// Non-ASCII gecos must be rejected before writing to LDAP.

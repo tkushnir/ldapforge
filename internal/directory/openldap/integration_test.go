@@ -133,8 +133,8 @@ func TestOpenLDAPLiveIntegration(t *testing.T) {
 	}
 
 	// User CRUD with RFC 3062 password modify over StartTLS + auto POSIX UID
-	if drv.Capabilities().SupportsTelegram || drv.Capabilities().SupportsMiddleName {
-		t.Fatalf("expected stock OpenLDAP schema SupportsTelegram=false and SupportsMiddleName=false, got %+v", drv.Capabilities())
+	if drv.Capabilities().SupportsTelegram || drv.Capabilities().SupportsMiddleName || drv.Capabilities().SupportsOtherMailbox {
+		t.Fatalf("expected stock OpenLDAP schema SupportsTelegram=false, SupportsMiddleName=false, SupportsOtherMailbox=false, got %+v", drv.Capabilities())
 	}
 	u, err := drv.CreateUser(ctx, directory.CreateUserInput{
 		Username:          "oltestuser",
@@ -175,6 +175,10 @@ func TestOpenLDAPLiveIntegration(t *testing.T) {
 	unsupportedTg := "@no_schema"
 	if _, err := drv.UpdateUser(ctx, u.DN, directory.UpdateUserInput{Telegram: &unsupportedTg}); !errors.Is(err, directory.ErrUnsupported) {
 		t.Fatalf("expected ErrUnsupported writing telegram on stock OpenLDAP schema, got %v", err)
+	}
+	unsupportedOM := "alt@example.com"
+	if _, err := drv.UpdateUser(ctx, u.DN, directory.UpdateUserInput{OtherMailbox: &unsupportedOM}); !errors.Is(err, directory.ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported writing otherMailbox on stock OpenLDAP schema, got %v", err)
 	}
 
 	if u.POSIX == nil || u.POSIX.UIDNumber == nil {

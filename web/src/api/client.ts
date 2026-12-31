@@ -40,6 +40,17 @@ export interface Capabilities {
   supports_avatar?: boolean;
   supports_telegram?: boolean;
   supports_middle_name?: boolean;
+  supports_other_mailbox?: boolean;
+}
+
+export interface UIFieldConfig {
+  label?: Record<string, string>;
+}
+
+export interface UIConfig {
+  fields?: {
+    other_mailbox?: UIFieldConfig;
+  };
 }
 
 export interface MeResponse {
@@ -56,6 +67,7 @@ export interface MeResponse {
   };
   policy: EffectivePolicy;
   capabilities: Capabilities;
+  ui?: UIConfig;
   directory: {
     base_dn: string;
     user_base_dn: string;
@@ -117,6 +129,7 @@ export interface User {
   middle_name?: string;
   sn: string;
   mail: string;
+  other_mailbox?: string;
   telephone_number: string;
   mobile?: string;
   title: string;

@@ -17,11 +17,18 @@ import (
 )
 
 type Driver struct {
-	cfg              *config.Config
-	cm               *directory.ConnManager
-	guard            *directory.Guardrails
-	telegramSchema   *directory.SchemaCache
-	middleNameSchema *directory.SchemaCache
+	cfg                *config.Config
+	cm                 *directory.ConnManager
+	guard              *directory.Guardrails
+	telegramSchema     *directory.SchemaCache
+	middleNameSchema   *directory.SchemaCache
+	otherMailboxSchema *directory.SchemaCache
+}
+
+type optionalUserSchemas struct {
+	telegram     directory.SchemaAttrSupport
+	middleName   directory.SchemaAttrSupport
+	otherMailbox directory.SchemaAttrSupport
 }
 
 const (
@@ -40,11 +47,12 @@ func init() {
 
 func New(cfg *config.Config, cm *directory.ConnManager, guard *directory.Guardrails) (directory.DirectoryDriver, error) {
 	return &Driver{
-		cfg:              cfg,
-		cm:               cm,
-		guard:            guard,
-		telegramSchema:   directory.NewSchemaCache(directory.DefaultSchemaCacheTTL),
-		middleNameSchema: directory.NewSchemaCache(directory.DefaultSchemaCacheTTL),
+		cfg:                cfg,
+		cm:                 cm,
+		guard:              guard,
+		telegramSchema:     directory.NewSchemaCache(directory.DefaultSchemaCacheTTL),
+		middleNameSchema:   directory.NewSchemaCache(directory.DefaultSchemaCacheTTL),
+		otherMailboxSchema: directory.NewSchemaCache(directory.DefaultSchemaCacheTTL),
 	}, nil
 }
 
@@ -66,35 +74,44 @@ func (d *Driver) Capabilities() directory.Capabilities {
 		SupportsAvatar:       true,
 		SupportsTelegram:     d.telegramSchema.Get().Supported,
 		SupportsMiddleName:   d.middleNameSchema.Get().Supported,
+		SupportsOtherMailbox: d.otherMailboxSchema.Get().Supported,
 	}
 }
 
-func (d *Driver) ensureSchemas(c *directory.Conn) (telegram, middleName directory.SchemaAttrSupport) {
+func (d *Driver) ensureSchemas(c *directory.Conn) optionalUserSchemas {
 	tg, tgOK := d.telegramSchema.Fresh()
 	mn, mnOK := d.middleNameSchema.Fresh()
-	if tgOK && mnOK {
-		return tg, mn
+	om, omOK := d.otherMailboxSchema.Fresh()
+	if tgOK && mnOK && omOK {
+		return optionalUserSchemas{telegram: tg, middleName: mn, otherMailbox: om}
 	}
 	res, err := directory.ProbeSchemaAttributes(
 		c,
-		[]string{directory.TelegramAttribute, directory.MiddleNameAttribute},
+		[]string{directory.TelegramAttribute, directory.MiddleNameAttribute, directory.OtherMailboxAttribute},
 		openLDAPUserBaseClasses,
 		false,
 	)
 	if err != nil {
-		return d.telegramSchema.Get(), d.middleNameSchema.Get()
+		return optionalUserSchemas{
+			telegram:     d.telegramSchema.Get(),
+			middleName:   d.middleNameSchema.Get(),
+			otherMailbox: d.otherMailboxSchema.Get(),
+		}
 	}
 	tg = res[strings.ToLower(directory.TelegramAttribute)]
 	mn = res[strings.ToLower(directory.MiddleNameAttribute)]
+	om = res[strings.ToLower(directory.OtherMailboxAttribute)]
 	d.telegramSchema.Set(tg)
 	d.middleNameSchema.Set(mn)
-	return tg, mn
+	d.otherMailboxSchema.Set(om)
+	return optionalUserSchemas{telegram: tg, middleName: mn, otherMailbox: om}
 }
 
 func (d *Driver) RefreshSchema(ctx context.Context) {
 	_, tgOK := d.telegramSchema.Fresh()
 	_, mnOK := d.middleNameSchema.Fresh()
-	if tgOK && mnOK {
+	_, omOK := d.otherMailboxSchema.Fresh()
+	if tgOK && mnOK && omOK {
 		return
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -238,21 +255,28 @@ func (d *Driver) findUserGroups(c *directory.Conn, userDN, uid string) []directo
 	return refs
 }
 
-func (d *Driver) userAttrs(tg, mn directory.SchemaAttrSupport) []string {
+func (d *Driver) userAttrs(schemas optionalUserSchemas) []string {
 	attrs := []string{
 		"dn", "uid", "cn", "displayName", "givenName", "sn", "mail",
 		"telephoneNumber", "mobile", "title", "departmentNumber", "o", "l", "description",
 		"pwdAccountLockedTime", "shadowExpire",
 	}
-	if mn.Supported {
-		attr := mn.AttrName
+	if schemas.middleName.Supported {
+		attr := schemas.middleName.AttrName
 		if attr == "" {
 			attr = directory.MiddleNameAttribute
 		}
 		attrs = append(attrs, attr)
 	}
-	if tg.Supported {
-		attr := tg.AttrName
+	if schemas.otherMailbox.Supported {
+		attr := schemas.otherMailbox.AttrName
+		if attr == "" {
+			attr = directory.OtherMailboxAttribute
+		}
+		attrs = append(attrs, attr)
+	}
+	if schemas.telegram.Supported {
+		attr := schemas.telegram.AttrName
 		if attr == "" {
 			attr = directory.TelegramAttribute
 		}
@@ -276,21 +300,28 @@ func (d *Driver) ListUsers(ctx context.Context, q directory.UserQuery) (*directo
 		base = d.cfg.LDAP.BaseDN
 	}
 
-	tg, mn := d.ensureSchemas(c)
+	schemas := d.ensureSchemas(c)
 
 	filter := "(&(objectClass=inetOrgPerson)"
 	if s := strings.TrimSpace(q.Search); s != "" {
 		esc := ldap.EscapeFilter(s)
 		var extraClauses strings.Builder
-		if mn.Supported {
-			attr := mn.AttrName
+		if schemas.middleName.Supported {
+			attr := schemas.middleName.AttrName
 			if attr == "" {
 				attr = directory.MiddleNameAttribute
 			}
 			extraClauses.WriteString("(" + attr + "=*" + esc + "*)")
 		}
-		if tg.Supported {
-			attr := tg.AttrName
+		if schemas.otherMailbox.Supported {
+			attr := schemas.otherMailbox.AttrName
+			if attr == "" {
+				attr = directory.OtherMailboxAttribute
+			}
+			extraClauses.WriteString("(" + attr + "=*" + esc + "*)")
+		}
+		if schemas.telegram.Supported {
+			attr := schemas.telegram.AttrName
 			if attr == "" {
 				attr = directory.TelegramAttribute
 			}
@@ -301,7 +332,7 @@ func (d *Driver) ListUsers(ctx context.Context, q directory.UserQuery) (*directo
 	}
 	filter += ")"
 
-	req := ldap.NewSearchRequest(base, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, 0, false, filter, d.userAttrs(tg, mn), nil)
+	req := ldap.NewSearchRequest(base, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, 0, false, filter, d.userAttrs(schemas), nil)
 	entries, err := d.cm.SearchPaged(c, req)
 	if err != nil {
 		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
@@ -398,8 +429,8 @@ func (d *Driver) listAvatarObjects(c *directory.Conn, base string) map[string]bo
 }
 
 func (d *Driver) getUserOnConn(c *directory.Conn, dn string) (*directory.User, error) {
-	tg, mn := d.ensureSchemas(c)
-	attrs := append(d.userAttrs(tg, mn), "jpegPhoto")
+	schemas := d.ensureSchemas(c)
+	attrs := append(d.userAttrs(schemas), "jpegPhoto")
 	req := ldap.NewSearchRequest(dn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 10, false, "(objectClass=inetOrgPerson)", attrs, nil)
 	res, err := c.Search(req)
 	if err != nil {
@@ -421,6 +452,9 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 	uid := strings.TrimSpace(in.Username)
 	if uid == "" {
 		return nil, errors.New("username (uid) is required")
+	}
+	if err := directory.ValidateEmail(in.OtherMailbox); err != nil {
+		return nil, err
 	}
 	cn := strings.TrimSpace(in.CN)
 	if cn == "" {
@@ -529,23 +563,32 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 
 	tgVal := strings.TrimSpace(in.Telegram)
 	mnVal := strings.TrimSpace(in.MiddleName)
-	var tg, mn directory.SchemaAttrSupport
-	if tgVal != "" || mnVal != "" {
-		tg, mn = d.ensureSchemas(c)
+	omVal := strings.TrimSpace(in.OtherMailbox)
+	var schemas optionalUserSchemas
+	if tgVal != "" || mnVal != "" || omVal != "" {
+		schemas = d.ensureSchemas(c)
 		if tgVal != "" {
-			if !tg.Supported {
+			if !schemas.telegram.Supported {
 				return nil, fmt.Errorf("%w: attribute %q is not defined in the directory schema", directory.ErrUnsupported, directory.TelegramAttribute)
 			}
-			if tg.AuxObjectClass != "" && !hasObjectClass(objectClasses, tg.AuxObjectClass) {
-				objectClasses = append(objectClasses, tg.AuxObjectClass)
+			if schemas.telegram.AuxObjectClass != "" && !hasObjectClass(objectClasses, schemas.telegram.AuxObjectClass) {
+				objectClasses = append(objectClasses, schemas.telegram.AuxObjectClass)
 			}
 		}
 		if mnVal != "" {
-			if !mn.Supported {
+			if !schemas.middleName.Supported {
 				return nil, fmt.Errorf("%w: attribute %q is not defined in the directory schema", directory.ErrUnsupported, directory.MiddleNameAttribute)
 			}
-			if mn.AuxObjectClass != "" && !hasObjectClass(objectClasses, mn.AuxObjectClass) {
-				objectClasses = append(objectClasses, mn.AuxObjectClass)
+			if schemas.middleName.AuxObjectClass != "" && !hasObjectClass(objectClasses, schemas.middleName.AuxObjectClass) {
+				objectClasses = append(objectClasses, schemas.middleName.AuxObjectClass)
+			}
+		}
+		if omVal != "" {
+			if !schemas.otherMailbox.Supported {
+				return nil, fmt.Errorf("%w: attribute %q is not defined in the directory schema", directory.ErrUnsupported, directory.OtherMailboxAttribute)
+			}
+			if schemas.otherMailbox.AuxObjectClass != "" && !hasObjectClass(objectClasses, schemas.otherMailbox.AuxObjectClass) {
+				objectClasses = append(objectClasses, schemas.otherMailbox.AuxObjectClass)
 			}
 		}
 	}
@@ -569,13 +612,20 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 	addOpt("displayName", displayName)
 	addOpt("givenName", in.GivenName)
 	if mnVal != "" {
-		attr := mn.AttrName
+		attr := schemas.middleName.AttrName
 		if attr == "" {
 			attr = directory.MiddleNameAttribute
 		}
 		addReq.Attribute(attr, []string{mnVal})
 	}
 	addOpt("mail", in.Email)
+	if omVal != "" {
+		attr := schemas.otherMailbox.AttrName
+		if attr == "" {
+			attr = directory.OtherMailboxAttribute
+		}
+		addReq.Attribute(attr, []string{omVal})
+	}
 	addOpt("telephoneNumber", in.TelephoneNumber)
 	addOpt("mobile", in.Mobile)
 	addOpt("title", in.Title)
@@ -584,7 +634,7 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 	addOpt("l", in.Locality)
 	addOpt("description", in.Description)
 	if tgVal != "" {
-		attr := tg.AttrName
+		attr := schemas.telegram.AttrName
 		if attr == "" {
 			attr = directory.TelegramAttribute
 		}
@@ -626,6 +676,12 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 }
 
 func (d *Driver) UpdateUser(ctx context.Context, dn string, in directory.UpdateUserInput) (*directory.User, error) {
+	if in.OtherMailbox != nil {
+		if err := directory.ValidateEmail(*in.OtherMailbox); err != nil {
+			return nil, err
+		}
+	}
+
 	c, err := d.cm.DialService(ctx)
 	if err != nil {
 		return nil, err
@@ -672,10 +728,19 @@ func (d *Driver) UpdateUser(ctx context.Context, dn string, in directory.UpdateU
 	apply("l", in.Locality)
 	apply("description", in.Description)
 
-	if in.Telegram != nil || in.MiddleName != nil {
-		tg, mn := d.ensureSchemas(c)
+	if in.Telegram != nil || in.MiddleName != nil || in.OtherMailbox != nil {
+		schemas := d.ensureSchemas(c)
 		if in.MiddleName != nil {
-			ok, err := directory.ApplyOptionalSchemaAttrUpdate(c, dn, directory.MiddleNameAttribute, mn, *in.MiddleName, mod)
+			ok, err := directory.ApplyOptionalSchemaAttrUpdate(c, dn, directory.MiddleNameAttribute, schemas.middleName, *in.MiddleName, mod)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				changes++
+			}
+		}
+		if in.OtherMailbox != nil {
+			ok, err := directory.ApplyOptionalSchemaAttrUpdate(c, dn, directory.OtherMailboxAttribute, schemas.otherMailbox, *in.OtherMailbox, mod)
 			if err != nil {
 				return nil, err
 			}
@@ -684,7 +749,7 @@ func (d *Driver) UpdateUser(ctx context.Context, dn string, in directory.UpdateU
 			}
 		}
 		if in.Telegram != nil {
-			ok, err := directory.ApplyOptionalSchemaAttrUpdate(c, dn, directory.TelegramAttribute, tg, *in.Telegram, mod)
+			ok, err := directory.ApplyOptionalSchemaAttrUpdate(c, dn, directory.TelegramAttribute, schemas.telegram, *in.Telegram, mod)
 			if err != nil {
 				return nil, err
 			}
@@ -1514,6 +1579,7 @@ func (d *Driver) entryToUser(e *ldap.Entry, groups []directory.GroupRef) directo
 		MiddleName:      e.GetAttributeValue(directory.MiddleNameAttribute),
 		Surname:         e.GetAttributeValue("sn"),
 		Email:           e.GetAttributeValue("mail"),
+		OtherMailbox:    e.GetAttributeValue(directory.OtherMailboxAttribute),
 		TelephoneNumber: e.GetAttributeValue("telephoneNumber"),
 		Mobile:          e.GetAttributeValue("mobile"),
 		Title:           e.GetAttributeValue("title"),

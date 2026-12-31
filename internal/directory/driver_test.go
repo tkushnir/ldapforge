@@ -158,3 +158,47 @@ func TestObjectScopeNormalizationAndMatching(t *testing.T) {
 		t.Fatal("all/empty scope must match both system and non-system objects")
 	}
 }
+
+func TestValidateEmail(t *testing.T) {
+	valid := []string{
+		"",
+		"   ",
+		"alice@example.com",
+		"alice.smith+alerts@sub.corp-domain.co.uk",
+		"user_1-2@lab.local",
+		"a@b.io",
+		"admin@xn--80ahd1agd.xn--p1ai",
+	}
+	for _, tc := range valid {
+		if err := ValidateEmail(tc); err != nil {
+			t.Errorf("ValidateEmail(%q) unexpectedly failed: %v", tc, err)
+		}
+	}
+
+	invalid := []string{
+		"not-an-email",
+		"alice@localhost",
+		"Alice <alice@example.com>",
+		"alice@example.c",
+		"alice@example.123",
+		".alice@example.com",
+		"alice.@example.com",
+		"alice..bob@example.com",
+		"alice@-example.com",
+		"alice@example-.com",
+		"alice@sub..example.com",
+		"alice bob@example.com",
+		"alice@example.com\n",
+		"иван@example.com",
+		`alice"@example.com`,
+		"alice@a@b.com",
+		strings.Repeat("a", 65) + "@example.com",
+		strings.Repeat("a", 60) + "@" + strings.Repeat("b.", 100) + "com",
+	}
+	for _, tc := range invalid {
+		err := ValidateEmail(tc)
+		if !errors.Is(err, ErrInvalidEmail) {
+			t.Errorf("ValidateEmail(%q) = %v, want ErrInvalidEmail", tc, err)
+		}
+	}
+}

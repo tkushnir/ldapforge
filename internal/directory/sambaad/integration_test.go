@@ -118,7 +118,7 @@ func TestSambaADLiveIntegration(t *testing.T) {
 	defer func() { _ = drv.DeleteOU(ctx, renamedDN) }()
 
 	// 5. User CRUD + unicodePwd + RFC2307 auto UID + duplicate UID rejection
-	if drv.Capabilities().SupportsTelegram || !drv.Capabilities().SupportsMiddleName {
+	if drv.Capabilities().SupportsTelegram || !drv.Capabilities().SupportsMiddleName || !drv.Capabilities().SupportsOtherMailbox {
 		t.Fatalf("unexpected stock Samba AD capabilities: %+v", drv.Capabilities())
 	}
 	created, err := drv.CreateUser(ctx, directory.CreateUserInput{
@@ -129,6 +129,7 @@ func TestSambaADLiveIntegration(t *testing.T) {
 		MiddleName:         "Mid",
 		Surname:            "Tester",
 		Email:              "inttest@lab.local",
+		OtherMailbox:       "inttest.alt@example.com",
 		Mobile:             "+1-555-0199",
 		Company:            "Lab Org",
 		Locality:           "Testville",
@@ -143,26 +144,37 @@ func TestSambaADLiveIntegration(t *testing.T) {
 	}
 	defer func() { _ = drv.DeleteUser(ctx, created.DN) }()
 
-	if created.CN != "Integration Test CN" || created.MiddleName != "Mid" || created.Mobile != "+1-555-0199" || created.Company != "Lab Org" || created.Locality != "Testville" || created.POSIX == nil || created.POSIX.Gecos != "Int Mid Tester" {
-		t.Fatalf("expected cn/middleName/mobile/company/l/gecos persisted on AD user, got %+v", created)
+	if created.CN != "Integration Test CN" || created.MiddleName != "Mid" || created.OtherMailbox != "inttest.alt@example.com" || created.Mobile != "+1-555-0199" || created.Company != "Lab Org" || created.Locality != "Testville" || created.POSIX == nil || created.POSIX.Gecos != "Int Mid Tester" {
+		t.Fatalf("expected cn/middleName/otherMailbox/mobile/company/l/gecos persisted on AD user, got %+v", created)
+	}
+	foundByOtherMailbox, err := drv.ListUsers(ctx, directory.UserQuery{BaseOU: renamedDN, Search: "inttest.alt", All: true})
+	if err != nil || foundByOtherMailbox.Total != 1 || foundByOtherMailbox.Items[0].OtherMailbox != "inttest.alt@example.com" {
+		t.Fatalf("ListUsers search by otherMailbox failed: res=%+v err=%v", foundByOtherMailbox, err)
 	}
 	updCN := "Integration Test Renamed"
 	updMid := "Middle2"
+	updOtherMailbox := "inttest.personal@example.org"
 	updMobile := "+1-555-0299"
 	updCompany := "Lab Corp"
 	updLocality := "New City"
 	upd, err := drv.UpdateUser(ctx, created.DN, directory.UpdateUserInput{
-		CN:         &updCN,
-		MiddleName: &updMid,
-		Mobile:     &updMobile,
-		Company:    &updCompany,
-		Locality:   &updLocality,
-		POSIX:      &directory.POSIXUser{ClearGecos: true},
+		CN:           &updCN,
+		MiddleName:   &updMid,
+		OtherMailbox: &updOtherMailbox,
+		Mobile:       &updMobile,
+		Company:      &updCompany,
+		Locality:     &updLocality,
+		POSIX:        &directory.POSIXUser{ClearGecos: true},
 	})
-	if err != nil || upd.CN != updCN || upd.DN == created.DN || upd.MiddleName != updMid || upd.Mobile != updMobile || upd.Company != updCompany || upd.Locality != updLocality || upd.POSIX == nil || upd.POSIX.Gecos != "" {
-		t.Fatalf("UpdateUser cn/middleName/mobile/company/l/clear_gecos failed: u=%+v err=%v", upd, err)
+	if err != nil || upd.CN != updCN || upd.DN == created.DN || upd.MiddleName != updMid || upd.OtherMailbox != updOtherMailbox || upd.Mobile != updMobile || upd.Company != updCompany || upd.Locality != updLocality || upd.POSIX == nil || upd.POSIX.Gecos != "" {
+		t.Fatalf("UpdateUser cn/middleName/otherMailbox/mobile/company/l/clear_gecos failed: u=%+v err=%v", upd, err)
 	}
 	created.DN = upd.DN
+	emptyOtherMailbox := ""
+	clearedOM, err := drv.UpdateUser(ctx, created.DN, directory.UpdateUserInput{OtherMailbox: &emptyOtherMailbox})
+	if err != nil || clearedOM.OtherMailbox != "" {
+		t.Fatalf("expected otherMailbox cleared on AD user, got %+v (err=%v)", clearedOM, err)
+	}
 	unsupportedTg := "@no_schema"
 	if _, err := drv.UpdateUser(ctx, created.DN, directory.UpdateUserInput{Telegram: &unsupportedTg}); !errors.Is(err, directory.ErrUnsupported) {
 		t.Fatalf("expected ErrUnsupported writing telegram on stock Samba AD schema, got %v", err)

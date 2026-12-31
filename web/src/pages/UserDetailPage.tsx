@@ -26,6 +26,7 @@ import { ConfirmDeleteModal } from '../components/ConfirmDeleteModal';
 import { DnText } from '../components/DnText';
 import { UserAvatar } from '../components/UserAvatar';
 import { AvatarUploadModal, CroppedAvatarResult } from '../components/AvatarUploadModal';
+import { isValidEmail, resolveLocalizedLabel } from '../utils/fields';
 
 function flattenOUs(nodes: OUNode[]): OUNode[] {
   const out: OUNode[] = [];
@@ -41,7 +42,7 @@ export function UserDetailPage() {
   const { id = '' } = useParams();
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { me } = useAuth();
 
   const userQ = useQuery({
@@ -69,6 +70,7 @@ export function UserDetailPage() {
   const [middleName, setMiddleName] = useState('');
   const [sn, setSn] = useState('');
   const [mail, setMail] = useState('');
+  const [otherMailbox, setOtherMailbox] = useState('');
   const [telephone, setTelephone] = useState('');
   const [mobile, setMobile] = useState('');
   const [title, setTitle] = useState('');
@@ -112,6 +114,7 @@ export function UserDetailPage() {
     setMiddleName(u.middle_name || '');
     setSn(u.sn || '');
     setMail(u.mail || '');
+    setOtherMailbox(u.other_mailbox || '');
     setTelephone(u.telephone_number || '');
     setMobile(u.mobile || '');
     setTitle(u.title || '');
@@ -151,6 +154,11 @@ export function UserDetailPage() {
 
   const isVisible = (f: string) => fieldAllowed(me.policy.visible_fields, f);
   const isEditable = (f: string) => canUpdate && fieldAllowed(me.policy.editable_fields, f);
+  const otherMailboxLabel = resolveLocalizedLabel(
+    me.ui?.fields?.other_mailbox?.label,
+    i18n.language,
+    t('users.otherMailbox'),
+  );
   const canEditAvatar =
     Boolean(me.capabilities.supports_avatar) &&
     canUpdate &&
@@ -225,6 +233,14 @@ export function UserDetailPage() {
     if (me.capabilities.supports_middle_name && isEditable('middleName')) payload.middle_name = middleName;
     if (isEditable('sn')) payload.sn = sn;
     if (isEditable('mail')) payload.mail = mail;
+    if (me.capabilities.supports_other_mailbox && isEditable('otherMailbox')) {
+      const trimmedOtherMailbox = otherMailbox.trim();
+      if (trimmedOtherMailbox && !isValidEmail(trimmedOtherMailbox)) {
+        setNotice({ kind: 'err', text: t('users.invalidEmail', { field: otherMailboxLabel }) });
+        return;
+      }
+      payload.other_mailbox = trimmedOtherMailbox;
+    }
     if (isEditable('telephoneNumber')) payload.telephone_number = telephone;
     if (isEditable('mobile')) payload.mobile = mobile;
     if (isEditable('title')) payload.title = title;
@@ -476,6 +492,18 @@ export function UserDetailPage() {
                     disabled={!isEditable('mail')}
                     value={mail}
                     onChange={(e) => setMail(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-50 disabled:text-slate-500"
+                  />
+                </div>
+              )}
+              {(me.capabilities.supports_other_mailbox || Boolean(u.other_mailbox)) && isVisible('otherMailbox') && (
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700">{otherMailboxLabel}</label>
+                  <input
+                    type="email"
+                    disabled={!me.capabilities.supports_other_mailbox || !isEditable('otherMailbox')}
+                    value={otherMailbox}
+                    onChange={(e) => setOtherMailbox(e.target.value)}
                     className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-50 disabled:text-slate-500"
                   />
                 </div>

@@ -91,6 +91,8 @@
     "middleName": "Middle Name",
     "sn": "Last Name",
     "mail": "Email",
+    "otherMailbox": "Other Mailbox",
+    "invalidEmail": "{{field}} must be a valid email address",
     "telephone": "Phone",
     "mobile": "Mobile Phone",
     "titleField": "Job Title",

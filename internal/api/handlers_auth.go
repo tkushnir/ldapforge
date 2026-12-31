@@ -347,10 +347,20 @@ func (s *Server) buildMeResponse(ctx context.Context, sess *auth.Session, policy
 		sr.RefreshSchema(ctx)
 	}
 
+	uiFields := map[string]any{}
+	if lbl := s.cfg.UI.Fields.OtherMailbox.Label.ToMap(); len(lbl) > 0 {
+		uiFields["other_mailbox"] = map[string]any{
+			"label": lbl,
+		}
+	}
+
 	return map[string]any{
 		"user":         userMap,
 		"policy":       policy,
 		"capabilities": s.driver.Capabilities(),
+		"ui": map[string]any{
+			"fields": uiFields,
+		},
 		"directory": map[string]any{
 			"base_dn":             s.cfg.LDAP.BaseDN,
 			"user_base_dn":        s.cfg.LDAP.UserBaseDN,

@@ -44,6 +44,7 @@ Use `ldapforge --validate-config` to verify configuration before deployment.
 | `POSIX_NIS_DOMAIN` | `""` | Optional Samba AD `msSFU30NisDomain` value written alongside RFC2307 POSIX attributes |
 | `AVATAR_MAX_SIZE_PX` | `290` | Target/maximum square avatar resolution in pixels (`32`..`1024`, e.g. `290`, `448`, `512`) |
 | `AVATAR_MAX_BYTES` | `102400` | Maximum stored avatar size in bytes (`8192`..`2097152`; default `100 KiB` matches Samba AD `thumbnailPhoto` schema limit; both JPEG and transparent PNG are supported with automatic re-encoding/downscaling to stay within the limit) |
+| `UI_OTHER_MAILBOX_LABEL` | `""` | Custom UI label for the `otherMailbox` user field: either a plain string (`Personal Email`) or a JSON locale map (`{"en":"Personal Email","ru":"Личный e-mail"}`); empty uses built-in i18n |
 | `PROTECTED_OBJECTS` | `""` | Extra comma-separated protected DNs, names, or SID suffixes (e.g. `-1105`) |
 | `ARCHIVE_OU` | `""` | Optional Archive OU to move soft-disabled users into |
 | `PASSWORD_MIN_LENGTH` | `14` | Minimum length offered by the UI password generator |
@@ -127,6 +128,46 @@ Behavior and safeguards in LDAPForge:
 * **Collision protection:** When allocating or validating a UPG user's ID, LDAPForge ensures the chosen ID is unused by both users (`uidNumber`) and real groups (`gidNumber`). When `posix.user_private_group` is enabled, group GID auto-allocation also skips existing user `uidNumber` values, and LDAPForge logs a startup warning if `uid_min..uid_max` and `gid_min..gid_max` overlap.
 
 > **Note for Samba Winbind (`idmap_ad`) environments:** Winbind does not support `auto_private_groups`; `unix_primary_group = yes` requires a real AD group object for every user's `gidNumber`. Under Winbind, either assign a shared primary group (`Domain Users`) with `umask 0022`/`0077` and supplementary AD groups, or create per-user AD groups with a distinct naming prefix/suffix (e.g. `upg-alice`).
+
+## UI Field Customization
+
+LDAPForge supports the single-value `otherMailbox` user attribute with strict email validation across user creation, user profile editing, and user search (built into Samba AD's schema; automatically discovered via LDAP schema probing in OpenLDAP).
+
+You can customize the display label of `otherMailbox` in `config.yaml`, Helm `values.yaml`, or via `UI_OTHER_MAILBOX_LABEL` using either a **plain string** (shown in all locales) or a **per-language map** (with automatic fallback `currentLocale → default → en → first configured value → built-in i18n`):
+
+```yaml
+# config.yaml — localized map
+ui:
+  fields:
+    other_mailbox:
+      label:
+        en: "Personal Email"
+        ru: "Личный e-mail"
+```
+
+```yaml
+# config.yaml — single universal label
+ui:
+  fields:
+    other_mailbox:
+      label: "Secondary Email"
+```
+
+```yaml
+# Helm values.yaml
+config:
+  ui:
+    fields:
+      otherMailbox:
+        label:
+          en: "Personal Email"
+          ru: "Личный e-mail"
+```
+
+```bash
+# Environment variable (plain string or JSON object)
+UI_OTHER_MAILBOX_LABEL='{"en":"Personal Email","ru":"Личный e-mail"}'
+```
 
 ## OIDC Integration
 

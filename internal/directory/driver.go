@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/mail"
 	"strings"
 	"time"
 
@@ -23,6 +24,7 @@ var (
 	ErrNotEmpty           = errors.New("organizational unit is not empty")
 	ErrInvalidAvatar      = errors.New("invalid avatar image")
 	ErrAvatarTooLarge     = errors.New("avatar exceeds maximum allowed size")
+	ErrInvalidEmail       = errors.New("invalid email address")
 )
 
 type POSIXIDKind string
@@ -78,6 +80,7 @@ type Capabilities struct {
 	SupportsAvatar       bool     `json:"supports_avatar"`
 	SupportsTelegram     bool     `json:"supports_telegram"`
 	SupportsMiddleName   bool     `json:"supports_middle_name"`
+	SupportsOtherMailbox bool     `json:"supports_other_mailbox"`
 }
 
 // AuthIdentity represents the identity resolved during direct LDAP login.
@@ -125,6 +128,7 @@ type User struct {
 	MiddleName         string     `json:"middle_name,omitempty"`
 	Surname            string     `json:"sn"`
 	Email              string     `json:"mail"`
+	OtherMailbox       string     `json:"other_mailbox,omitempty"`
 	TelephoneNumber    string     `json:"telephone_number"`
 	Mobile             string     `json:"mobile"`
 	Title              string     `json:"title"`
@@ -215,6 +219,7 @@ type CreateUserInput struct {
 	MiddleName         string     `json:"middle_name,omitempty"`
 	Surname            string     `json:"sn"`
 	Email              string     `json:"mail"`
+	OtherMailbox       string     `json:"other_mailbox,omitempty"`
 	TelephoneNumber    string     `json:"telephone_number"`
 	Mobile             string     `json:"mobile"`
 	Title              string     `json:"title"`
@@ -243,6 +248,7 @@ type UpdateUserInput struct {
 	MiddleName      *string    `json:"middle_name,omitempty"`
 	Surname         *string    `json:"sn,omitempty"`
 	Email           *string    `json:"mail,omitempty"`
+	OtherMailbox    *string    `json:"other_mailbox,omitempty"`
 	TelephoneNumber *string    `json:"telephone_number,omitempty"`
 	Mobile          *string    `json:"mobile,omitempty"`
 	Title           *string    `json:"title,omitempty"`
@@ -378,6 +384,92 @@ func ValidateGecos(val string) error {
 		}
 	}
 	return nil
+}
+
+// ValidateEmail performs strict email address validation for single-value
+// address fields such as otherMailbox. An empty string is allowed (meaning unset/clear).
+func ValidateEmail(val string) error {
+	for i := range len(val) {
+		if val[i] < 0x20 || val[i] >= 0x7f {
+			return fmt.Errorf("%w: must contain only printable ASCII characters without control characters", ErrInvalidEmail)
+		}
+	}
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return nil
+	}
+	if len(val) > 254 {
+		return fmt.Errorf("%w: must be at most 254 characters", ErrInvalidEmail)
+	}
+	if strings.Contains(val, " ") {
+		return fmt.Errorf("%w: must not contain spaces", ErrInvalidEmail)
+	}
+	addr, err := mail.ParseAddress(val)
+	if err != nil || addr.Address != val || addr.Name != "" {
+		return fmt.Errorf("%w: must be a plain email address (e.g. user@example.com)", ErrInvalidEmail)
+	}
+	local, domain, ok := strings.Cut(val, "@")
+	if !ok || strings.Contains(domain, "@") || len(local) == 0 || len(local) > 64 || len(domain) < 3 || len(domain) > 253 {
+		return fmt.Errorf("%w: must be a valid email address (e.g. user@example.com)", ErrInvalidEmail)
+	}
+	if !isValidEmailLocalPart(local) || !isValidEmailDomain(domain) {
+		return fmt.Errorf("%w: must be a valid email address (e.g. user@example.com)", ErrInvalidEmail)
+	}
+	return nil
+}
+
+func isValidEmailLocalPart(local string) bool {
+	if strings.HasPrefix(local, ".") || strings.HasSuffix(local, ".") || strings.Contains(local, "..") {
+		return false
+	}
+	for i := range len(local) {
+		ch := local[i]
+		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+		if isAlphaNum || ch == '.' || strings.ContainsRune("!#$%&'*+-/=?^_`{|}~", rune(ch)) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isValidEmailDomain(domain string) bool {
+	if !strings.Contains(domain, ".") {
+		return false
+	}
+	labels := strings.Split(domain, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		for i := range len(label) {
+			ch := label[i]
+			isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+			if (i == 0 || i == len(label)-1) && !isAlphaNum {
+				return false
+			}
+			if !isAlphaNum && ch != '-' {
+				return false
+			}
+		}
+	}
+	tld := labels[len(labels)-1]
+	if len(tld) < 2 {
+		return false
+	}
+	if strings.HasPrefix(strings.ToLower(tld), "xn--") {
+		return len(tld) >= 6
+	}
+	for i := range len(tld) {
+		ch := tld[i]
+		if (ch < 'a' || ch > 'z') && (ch < 'A' || ch > 'Z') {
+			return false
+		}
+	}
+	return true
 }
 
 func findUnescapedComma(s string) int {

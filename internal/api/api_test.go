@@ -38,14 +38,15 @@ func (m *mockDriver) RefreshSchema(context.Context) {
 }
 func (m *mockDriver) Capabilities() directory.Capabilities {
 	return directory.Capabilities{
-		DriverName:         "samba-ad",
-		SupportsUAC:        true,
-		SupportsLockout:    true,
-		SupportsOUTree:     true,
-		SupportsAvatar:     true,
-		SupportsTelegram:   m.supportsTelegram,
-		SupportsMiddleName: true,
-		GroupKinds:         []string{"ad_group"},
+		DriverName:           "samba-ad",
+		SupportsUAC:          true,
+		SupportsLockout:      true,
+		SupportsOUTree:       true,
+		SupportsAvatar:       true,
+		SupportsTelegram:     m.supportsTelegram,
+		SupportsMiddleName:   true,
+		SupportsOtherMailbox: true,
+		GroupKinds:           []string{"ad_group"},
 	}
 }
 func (m *mockDriver) Ping(context.Context) error { return m.pingErr }
@@ -106,20 +107,21 @@ func (m *mockDriver) CreateUser(_ context.Context, in directory.CreateUserInput)
 	}
 	dn := "CN=" + cn + "," + in.TargetOU
 	u := directory.User{
-		DN:          dn,
-		ID:          directory.EncodeDN(dn),
-		CN:          cn,
-		Username:    in.Username,
-		DisplayName: in.DisplayName,
-		MiddleName:  in.MiddleName,
-		Email:       in.Email,
-		Mobile:      in.Mobile,
-		Company:     in.Company,
-		Locality:    in.Locality,
-		Telegram:    in.Telegram,
-		POSIX:       in.POSIX,
-		OU:          in.TargetOU,
-		Enabled:     true,
+		DN:           dn,
+		ID:           directory.EncodeDN(dn),
+		CN:           cn,
+		Username:     in.Username,
+		DisplayName:  in.DisplayName,
+		MiddleName:   in.MiddleName,
+		Email:        in.Email,
+		OtherMailbox: in.OtherMailbox,
+		Mobile:       in.Mobile,
+		Company:      in.Company,
+		Locality:     in.Locality,
+		Telegram:     in.Telegram,
+		POSIX:        in.POSIX,
+		OU:           in.TargetOU,
+		Enabled:      true,
 	}
 	m.users[dn] = u
 	return &u, nil
@@ -131,6 +133,9 @@ func (m *mockDriver) UpdateUser(_ context.Context, dn string, in directory.Updat
 	}
 	if in.Email != nil {
 		u.Email = *in.Email
+	}
+	if in.OtherMailbox != nil {
+		u.OtherMailbox = *in.OtherMailbox
 	}
 	if in.MiddleName != nil {
 		u.MiddleName = *in.MiddleName

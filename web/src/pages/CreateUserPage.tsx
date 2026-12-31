@@ -8,6 +8,7 @@ import { useAuth } from '../auth/AuthContext';
 import { PasswordGeneratorModal } from '../components/PasswordGeneratorModal';
 import { UserAvatar } from '../components/UserAvatar';
 import { AvatarUploadModal, CroppedAvatarResult } from '../components/AvatarUploadModal';
+import { isValidEmail, resolveLocalizedLabel } from '../utils/fields';
 
 function flattenOUs(nodes: OUNode[]): OUNode[] {
   const out: OUNode[] = [];
@@ -20,7 +21,7 @@ function flattenOUs(nodes: OUNode[]): OUNode[] {
 }
 
 export function CreateUserPage() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { me } = useAuth();
   const navigate = useNavigate();
   const qc = useQueryClient();
@@ -35,6 +36,7 @@ export function CreateUserPage() {
   const [middleName, setMiddleName] = useState('');
   const [sn, setSn] = useState('');
   const [mail, setMail] = useState('');
+  const [otherMailbox, setOtherMailbox] = useState('');
   const [telephone, setTelephone] = useState('');
   const [mobile, setMobile] = useState('');
   const [title, setTitle] = useState('');
@@ -90,6 +92,11 @@ export function CreateUserPage() {
     hasCap(me.policy, 'users', 'update') &&
     (canEdit('avatar') || canEdit('thumbnailPhoto') || canEdit('jpegPhoto'));
   const isReq = (field: string) => me.policy.required_fields?.some((f) => f.toLowerCase() === field.toLowerCase());
+  const otherMailboxLabel = resolveLocalizedLabel(
+    me.ui?.fields?.other_mailbox?.label,
+    i18n.language,
+    t('users.otherMailbox'),
+  );
   const allOUs = ouTreeQ.data ? flattenOUs(ouTreeQ.data.tree) : [];
 
   const handleAllocUID = async () => {
@@ -135,6 +142,11 @@ export function CreateUserPage() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    const trimmedOtherMailbox = otherMailbox.trim();
+    if (me.capabilities.supports_other_mailbox && canEdit('otherMailbox') && trimmedOtherMailbox && !isValidEmail(trimmedOtherMailbox)) {
+      setError(t('users.invalidEmail', { field: otherMailboxLabel }));
+      return;
+    }
     setSubmitting(true);
     try {
       const payload: Record<string, unknown> = {
@@ -162,6 +174,9 @@ export function CreateUserPage() {
       }
       if (me.capabilities.supports_middle_name && canEdit('middleName')) {
         payload.middle_name = middleName;
+      }
+      if (me.capabilities.supports_other_mailbox && canEdit('otherMailbox') && trimmedOtherMailbox) {
+        payload.other_mailbox = trimmedOtherMailbox;
       }
       if (me.capabilities.supports_telegram && canEdit('telegram')) {
         payload.telegram = telegram;
@@ -345,6 +360,21 @@ export function CreateUserPage() {
                   required={isReq('mail')}
                   value={mail}
                   onChange={(e) => setMail(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+            )}
+
+            {me.capabilities.supports_other_mailbox && canEdit('otherMailbox') && (
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700">
+                  {otherMailboxLabel} {isReq('otherMailbox') && '*'}
+                </label>
+                <input
+                  type="email"
+                  required={isReq('otherMailbox')}
+                  value={otherMailbox}
+                  onChange={(e) => setOtherMailbox(e.target.value)}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
                 />
               </div>

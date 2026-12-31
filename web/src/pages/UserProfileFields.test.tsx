@@ -1,14 +1,21 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, act } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { api, MeResponse, User } from '../api/client';
 import { AuthProvider } from '../auth/AuthContext';
+import i18n from '../i18n';
 import { CreateUserPage } from './CreateUserPage';
 import { UserDetailPage } from './UserDetailPage';
 
-function makeMe(opts: { supportsTelegram: boolean; supportsMiddleName?: boolean; posixEnabled?: boolean }): MeResponse {
+function makeMe(opts: {
+  supportsTelegram: boolean;
+  supportsMiddleName?: boolean;
+  supportsOtherMailbox?: boolean;
+  otherMailboxLabel?: Record<string, string>;
+  posixEnabled?: boolean;
+}): MeResponse {
   return {
     user: {
       username: 'adminuser',
@@ -46,7 +53,17 @@ function makeMe(opts: { supportsTelegram: boolean; supportsMiddleName?: boolean;
       supports_avatar: false,
       supports_telegram: opts.supportsTelegram,
       supports_middle_name: opts.supportsMiddleName ?? true,
+      supports_other_mailbox: opts.supportsOtherMailbox ?? true,
     },
+    ui: opts.otherMailboxLabel
+      ? {
+          fields: {
+            other_mailbox: {
+              label: opts.otherMailboxLabel,
+            },
+          },
+        }
+      : { fields: {} },
     directory: {
       base_dn: 'DC=lab,DC=local',
       user_base_dn: 'OU=Employees,DC=lab,DC=local',
@@ -79,6 +96,7 @@ const sampleUser: User = {
   middle_name: 'Michael',
   sn: 'Doe',
   mail: 'jdoe@lab.local',
+  other_mailbox: 'jdoe.personal@example.com',
   telephone_number: '+1-555-0001',
   mobile: '+1-555-0100',
   title: 'Engineer',
@@ -164,6 +182,7 @@ describe('User profile fields (cn/name, middleName, mobile, company, l, telegram
     await user.type(requiredInputs[1], 'StrongPass123!');
     await user.type(inputNextToLabel('Full Name (CN)'), 'John Doe');
     await user.type(inputNextToLabel('Middle Name'), 'Michael');
+    await user.type(inputNextToLabel('Other Mailbox'), 'jdoe.personal@example.com');
     await user.type(inputNextToLabel('Mobile Phone'), '+1-555-0100');
     await user.type(inputNextToLabel('Company'), 'Acme Corp');
     await user.type(inputNextToLabel('City'), 'Berlin');
@@ -178,6 +197,7 @@ describe('User profile fields (cn/name, middleName, mobile, company, l, telegram
           username: 'jdoe',
           cn: 'John Doe',
           middle_name: 'Michael',
+          other_mailbox: 'jdoe.personal@example.com',
           mobile: '+1-555-0100',
           company: 'Acme Corp',
           l: 'Berlin',
@@ -188,13 +208,13 @@ describe('User profile fields (cn/name, middleName, mobile, company, l, telegram
     });
   });
 
-  it('hides telegram and middleName when directory schema does not define them', async () => {
+  it('hides telegram, middleName, and otherMailbox when directory schema does not define them', async () => {
     const user = userEvent.setup();
-    const me = makeMe({ supportsTelegram: false, supportsMiddleName: false, posixEnabled: false });
+    const me = makeMe({ supportsTelegram: false, supportsMiddleName: false, supportsOtherMailbox: false, posixEnabled: false });
     vi.spyOn(api, 'me').mockResolvedValue(me);
-    const userNoMiddle = { ...sampleUser, middle_name: '' };
-    vi.spyOn(api, 'getUser').mockResolvedValue(userNoMiddle);
-    const updateSpy = vi.spyOn(api, 'updateUser').mockResolvedValue(userNoMiddle);
+    const userNoOptional = { ...sampleUser, middle_name: '', other_mailbox: '' };
+    vi.spyOn(api, 'getUser').mockResolvedValue(userNoOptional);
+    const updateSpy = vi.spyOn(api, 'updateUser').mockResolvedValue(userNoOptional);
 
     renderWithRoute('/users/u-jdoe', me);
 
@@ -205,6 +225,7 @@ describe('User profile fields (cn/name, middleName, mobile, company, l, telegram
     expect(inputNextToLabel('City').value).toBe('Berlin');
     expect(screen.queryByText('Telegram', { selector: 'label' })).not.toBeInTheDocument();
     expect(screen.queryByText('Middle Name', { selector: 'label' })).not.toBeInTheDocument();
+    expect(screen.queryByText('Other Mailbox', { selector: 'label' })).not.toBeInTheDocument();
 
     await user.clear(inputNextToLabel('City'));
     await user.type(inputNextToLabel('City'), 'Munich');
@@ -223,6 +244,77 @@ describe('User profile fields (cn/name, middleName, mobile, company, l, telegram
     });
     expect(updateSpy.mock.calls[0][1]).not.toHaveProperty('telegram');
     expect(updateSpy.mock.calls[0][1]).not.toHaveProperty('middle_name');
+    expect(updateSpy.mock.calls[0][1]).not.toHaveProperty('other_mailbox');
+  });
+
+  it('uses localized custom otherMailbox label and enforces strict email validation', async () => {
+    const user = userEvent.setup();
+    const me = makeMe({
+      supportsTelegram: false,
+      supportsMiddleName: true,
+      supportsOtherMailbox: true,
+      otherMailboxLabel: { en: 'Personal Email', ru: 'Личный e-mail' },
+      posixEnabled: false,
+    });
+    vi.spyOn(api, 'me').mockResolvedValue(me);
+    vi.spyOn(api, 'getUser').mockResolvedValue(sampleUser);
+    const updateSpy = vi.spyOn(api, 'updateUser').mockResolvedValue({ ...sampleUser, other_mailbox: 'new.mail@example.org' });
+
+    renderWithRoute('/users/u-jdoe', me);
+
+    expect(await screen.findByText('John Doe')).toBeInTheDocument();
+    expect(inputNextToLabel('Personal Email').value).toBe('jdoe.personal@example.com');
+
+    // Switch language live to Russian and confirm custom localized label updates immediately.
+    await act(async () => {
+      await i18n.changeLanguage('ru');
+    });
+    const ruInput = inputNextToLabel('Личный e-mail');
+    expect(ruInput.value).toBe('jdoe.personal@example.com');
+
+    // Strict email validation blocks domain without TLD (e.g. user@localhost) before calling API.
+    await user.clear(ruInput);
+    await user.type(ruInput, 'jdoe@localhost');
+    await user.click(screen.getAllByRole('button', { name: 'Сохранить' })[0]);
+
+    expect(await screen.findByText('Поле «Личный e-mail» должно содержать корректный адрес e-mail')).toBeInTheDocument();
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    // Valid email passes validation and submits cleanly.
+    await user.clear(ruInput);
+    await user.type(ruInput, 'new.mail@example.org');
+    await user.click(screen.getAllByRole('button', { name: 'Сохранить' })[0]);
+
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith(
+        'u-jdoe',
+        expect.objectContaining({ other_mailbox: 'new.mail@example.org' }),
+      );
+    });
+  });
+
+  it('rejects invalid otherMailbox email on CreateUserPage with custom plain label', async () => {
+    const user = userEvent.setup();
+    const me = makeMe({
+      supportsTelegram: false,
+      supportsMiddleName: true,
+      supportsOtherMailbox: true,
+      otherMailboxLabel: { default: 'Backup Email' },
+      posixEnabled: false,
+    });
+    vi.spyOn(api, 'me').mockResolvedValue(me);
+    const createSpy = vi.spyOn(api, 'createUser').mockResolvedValue(sampleUser);
+
+    renderWithRoute('/users/new', me);
+
+    const requiredInputs = Array.from(document.querySelectorAll('input[required]')) as HTMLInputElement[];
+    await user.type(requiredInputs[0], 'jdoe');
+    await user.type(requiredInputs[1], 'StrongPass123!');
+    await user.type(inputNextToLabel('Backup Email'), 'jdoe@localhost');
+    await user.click(screen.getByRole('button', { name: 'Create' }));
+
+    expect(await screen.findByText('Backup Email must be a valid email address')).toBeInTheDocument();
+    expect(createSpy).not.toHaveBeenCalled();
   });
 
   it('edits cn (with ID redirect), middleName, telegram, and clears gecos on UserDetailPage', async () => {

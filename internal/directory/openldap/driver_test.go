@@ -861,8 +861,8 @@ func TestOpenLDAPProfileFieldsAndTelegramAuxClass(t *testing.T) {
 	ctx := t.Context()
 	drv := newMockOpenLDAPDriver(t, []string{dc.URL()}, config.FailoverModePriority)
 	drv.RefreshSchema(ctx)
-	if drv.Capabilities().SupportsTelegram || drv.Capabilities().SupportsMiddleName {
-		t.Fatalf("expected SupportsTelegram=false and SupportsMiddleName=false on stock OpenLDAP schema, got %+v", drv.Capabilities())
+	if drv.Capabilities().SupportsTelegram || drv.Capabilities().SupportsMiddleName || drv.Capabilities().SupportsOtherMailbox {
+		t.Fatalf("expected SupportsTelegram=false, SupportsMiddleName=false, SupportsOtherMailbox=false on stock OpenLDAP schema, got %+v", drv.Capabilities())
 	}
 
 	u, err := drv.CreateUser(ctx, directory.CreateUserInput{
@@ -906,8 +906,16 @@ func TestOpenLDAPProfileFieldsAndTelegramAuxClass(t *testing.T) {
 	if _, err := drv.UpdateUser(ctx, u.DN, directory.UpdateUserInput{MiddleName: &badMN}); !errors.Is(err, directory.ErrUnsupported) {
 		t.Fatalf("expected ErrUnsupported updating middleName when unsupported, got %v", err)
 	}
+	badOM := "alt@example.com"
+	if _, err := drv.UpdateUser(ctx, u.DN, directory.UpdateUserInput{OtherMailbox: &badOM}); !errors.Is(err, directory.ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported updating otherMailbox when unsupported, got %v", err)
+	}
+	invalidOM := "bad@localhost"
+	if _, err := drv.UpdateUser(ctx, u.DN, directory.UpdateUserInput{OtherMailbox: &invalidOM}); !errors.Is(err, directory.ErrInvalidEmail) {
+		t.Fatalf("expected ErrInvalidEmail for invalid otherMailbox, got %v", err)
+	}
 
-	// Add telegram and middleName via a shared AUXILIARY objectClass telegramAccount.
+	// Add telegram, middleName, and otherMailbox via a shared AUXILIARY objectClass telegramAccount.
 	dc.seed("cn=Subschema", map[string][]string{
 		"objectClass": {"top", "subschema"},
 		"attributeTypes": {
@@ -915,34 +923,41 @@ func TestOpenLDAPProfileFieldsAndTelegramAuxClass(t *testing.T) {
 			`( 2.5.4.7 NAME 'l' SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 )`,
 			`( 1.3.6.1.4.1.99999.1.1 NAME 'telegram' SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 SINGLE-VALUE )`,
 			`( 2.16.840.1.113730.3.1.34 NAME 'middleName' SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 SINGLE-VALUE )`,
+			`( 1.2.840.113556.1.4.651 NAME 'otherMailbox' SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 )`,
 		},
 		"objectClasses": {
 			`( 2.5.6.0 NAME 'top' ABSTRACT MUST objectClass )`,
 			`( 2.16.840.1.113730.3.2.2 NAME 'inetOrgPerson' SUP top STRUCTURAL MUST ( cn $ sn ) MAY ( uid $ mail $ mobile $ o $ l ) )`,
-			`( 1.3.6.1.4.1.99999.2.1 NAME 'telegramAccount' SUP top AUXILIARY MAY ( telegram $ middleName ) )`,
+			`( 1.3.6.1.4.1.99999.2.1 NAME 'telegramAccount' SUP top AUXILIARY MAY ( telegram $ middleName $ otherMailbox ) )`,
 		},
 	})
 
 	drv2 := newMockOpenLDAPDriver(t, []string{dc.URL()}, config.FailoverModePriority)
 	drv2.RefreshSchema(ctx)
-	if !drv2.Capabilities().SupportsTelegram || !drv2.Capabilities().SupportsMiddleName {
-		t.Fatalf("expected both SupportsTelegram and SupportsMiddleName true, got %+v", drv2.Capabilities())
+	if !drv2.Capabilities().SupportsTelegram || !drv2.Capabilities().SupportsMiddleName || !drv2.Capabilities().SupportsOtherMailbox {
+		t.Fatalf("expected SupportsTelegram, SupportsMiddleName, and SupportsOtherMailbox true, got %+v", drv2.Capabilities())
 	}
 
-	// Update existing user with BOTH telegram and middleName -> attaches shared auxiliary objectClass ONCE.
+	// Update existing user with telegram, middleName, and otherMailbox -> attaches shared auxiliary objectClass ONCE.
 	tgHandle := "@jdoe_tg"
 	mnVal := "Michael"
+	omVal := "jdoe.personal@example.com"
 	newCity := "Berlin"
 	upd, err := drv2.UpdateUser(ctx, u.DN, directory.UpdateUserInput{
-		Locality:   &newCity,
-		MiddleName: &mnVal,
-		Telegram:   &tgHandle,
+		Locality:     &newCity,
+		MiddleName:   &mnVal,
+		OtherMailbox: &omVal,
+		Telegram:     &tgHandle,
 	})
 	if err != nil {
-		t.Fatalf("UpdateUser with telegram and middleName failed: %v", err)
+		t.Fatalf("UpdateUser with telegram, middleName, and otherMailbox failed: %v", err)
 	}
-	if upd.Locality != "Berlin" || upd.Telegram != "@jdoe_tg" || upd.MiddleName != "Michael" {
+	if upd.Locality != "Berlin" || upd.Telegram != "@jdoe_tg" || upd.MiddleName != "Michael" || upd.OtherMailbox != "jdoe.personal@example.com" {
 		t.Fatalf("unexpected updated user: %+v", upd)
+	}
+	found, err := drv2.ListUsers(ctx, directory.UserQuery{Search: "jdoe.personal", All: true})
+	if err != nil || found.Total != 1 || found.Items[0].OtherMailbox != "jdoe.personal@example.com" {
+		t.Fatalf("expected ListUsers search by otherMailbox to find user, got %+v (err=%v)", found, err)
 	}
 	dc.mu.Lock()
 	entry := dc.entries[strings.ToLower(u.DN)]
@@ -957,25 +972,26 @@ func TestOpenLDAPProfileFieldsAndTelegramAuxClass(t *testing.T) {
 		t.Fatalf("expected telegramAccount auxiliary objectClass attached exactly once, got %v", entry.Attrs["objectClass"])
 	}
 
-	// Create new user with telegram attaches auxiliary class on Add.
+	// Create new user with telegram and otherMailbox attaches auxiliary class on Add.
 	u2, err := drv2.CreateUser(ctx, directory.CreateUserInput{
-		Username: "jane",
-		Mobile:   "+49-170-9999999",
-		Company:  "OpenLab",
-		Locality: "Cologne",
-		Telegram: "@jane_tg",
+		Username:     "jane",
+		Mobile:       "+49-170-9999999",
+		Company:      "OpenLab",
+		Locality:     "Cologne",
+		OtherMailbox: "jane.alt@example.com",
+		Telegram:     "@jane_tg",
 	})
 	if err != nil {
-		t.Fatalf("CreateUser with telegram failed: %v", err)
+		t.Fatalf("CreateUser with telegram and otherMailbox failed: %v", err)
 	}
-	if u2.Telegram != "@jane_tg" || u2.Locality != "Cologne" || u2.Mobile != "+49-170-9999999" {
-		t.Fatalf("unexpected created user with telegram: %+v", u2)
+	if u2.Telegram != "@jane_tg" || u2.OtherMailbox != "jane.alt@example.com" || u2.Locality != "Cologne" || u2.Mobile != "+49-170-9999999" {
+		t.Fatalf("unexpected created user with telegram/otherMailbox: %+v", u2)
 	}
 
-	// Clear telegram cleanly.
+	// Clear telegram and otherMailbox cleanly.
 	empty := ""
-	cleared, err := drv2.UpdateUser(ctx, u2.DN, directory.UpdateUserInput{Telegram: &empty})
-	if err != nil || cleared.Telegram != "" {
-		t.Fatalf("expected telegram cleared, got %+v (err=%v)", cleared, err)
+	cleared, err := drv2.UpdateUser(ctx, u2.DN, directory.UpdateUserInput{Telegram: &empty, OtherMailbox: &empty})
+	if err != nil || cleared.Telegram != "" || cleared.OtherMailbox != "" {
+		t.Fatalf("expected telegram and otherMailbox cleared, got %+v (err=%v)", cleared, err)
 	}
 }

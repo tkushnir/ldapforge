@@ -453,3 +453,162 @@ func TestRolesValidateErrorCases(t *testing.T) {
 		t.Fatal("expected unknown field in ParseRolesYAML to fail")
 	}
 }
+
+func TestLocalizedStringAndUIOtherMailboxLabelConfig(t *testing.T) {
+	dir := t.TempDir()
+	rolesPath := filepath.Join(dir, "roles.yaml")
+	rolesYAML := `
+roles:
+  - name: admin
+    display_name: "Admin"
+    match_groups: ["Admins"]
+    ui_mode: tree
+    capabilities:
+      users: [read]
+      groups: [read]
+      ous: [read]
+      rbac: [read]
+    scope:
+      allowed_ous: ["*"]
+      allowed_groups: ["*"]
+    fields:
+      users:
+        visible: ["*"]
+        editable: ["*"]
+`
+	if err := os.WriteFile(rolesPath, []byte(rolesYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	baseYAML := `
+ldap:
+  driver: samba-ad
+  urls: ["ldaps://dc1.lab.local:636"]
+  base_dn: "DC=lab,DC=local"
+  bind_dn: "CN=svc,CN=Users,DC=lab,DC=local"
+  bind_password: "YamlPassword123!"
+auth:
+  session_secret: "0123456789abcdef0123456789abcdef"
+`
+
+	t.Run("plain string in YAML", func(t *testing.T) {
+		p := filepath.Join(dir, "plain.yaml")
+		body := baseYAML + "ui:\n  fields:\n    other_mailbox:\n      label: \"  Personal Email  \"\n"
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(p, rolesPath)
+		if err != nil {
+			t.Fatalf("Load failed: %v", err)
+		}
+		got := cfg.UI.Fields.OtherMailbox.Label.ToMap()
+		if len(got) != 1 || got["default"] != "Personal Email" {
+			t.Fatalf("unexpected plain label map: %+v", got)
+		}
+	})
+
+	t.Run("localized map in YAML with default and underscore locale", func(t *testing.T) {
+		p := filepath.Join(dir, "map.yaml")
+		body := baseYAML + `
+ui:
+  fields:
+    other_mailbox:
+      label:
+        default: "Secondary Email"
+        EN: "Personal Email"
+        ru_RU: "Личный e-mail"
+        de: "   "
+`
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(p, rolesPath)
+		if err != nil {
+			t.Fatalf("Load failed: %v", err)
+		}
+		got := cfg.UI.Fields.OtherMailbox.Label.ToMap()
+		if got["default"] != "Secondary Email" || got["en"] != "Personal Email" || got["ru-ru"] != "Личный e-mail" {
+			t.Fatalf("unexpected localized label map: %+v", got)
+		}
+		if _, exists := got["de"]; exists {
+			t.Fatalf("expected blank locale entry omitted, got %+v", got)
+		}
+	})
+
+	t.Run("null or omitted label yields nil map", func(t *testing.T) {
+		p := filepath.Join(dir, "null.yaml")
+		body := baseYAML + "ui:\n  fields:\n    other_mailbox:\n      label: null\n"
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(p, rolesPath)
+		if err != nil {
+			t.Fatalf("Load failed: %v", err)
+		}
+		if got := cfg.UI.Fields.OtherMailbox.Label.ToMap(); got != nil {
+			t.Fatalf("expected nil map for null label, got %+v", got)
+		}
+	})
+
+	t.Run("invalid YAML sequence rejected", func(t *testing.T) {
+		p := filepath.Join(dir, "seq.yaml")
+		body := baseYAML + "ui:\n  fields:\n    other_mailbox:\n      label:\n        - one\n        - two\n"
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(p, rolesPath); err == nil {
+			t.Fatal("expected YAML sequence label to fail Load")
+		}
+	})
+
+	t.Run("invalid locale key or control chars rejected", func(t *testing.T) {
+		p := filepath.Join(dir, "badkey.yaml")
+		body := baseYAML + "ui:\n  fields:\n    other_mailbox:\n      label:\n        \"1bad\": \"Oops\"\n"
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(p, rolesPath); err == nil || !strings.Contains(err.Error(), "invalid locale key") {
+			t.Fatalf("expected invalid locale key error, got %v", err)
+		}
+
+		ls := LocalizedString{Default: "bad\nline"}
+		if err := ls.Validate(); err == nil || !strings.Contains(err.Error(), "control characters") {
+			t.Fatalf("expected control char error, got %v", err)
+		}
+		lsLong := LocalizedString{Default: strings.Repeat("a", 129)}
+		if err := lsLong.Validate(); err == nil || !strings.Contains(err.Error(), "128 characters") {
+			t.Fatalf("expected max length error, got %v", err)
+		}
+	})
+
+	t.Run("UI_OTHER_MAILBOX_LABEL env overrides plain string and JSON map", func(t *testing.T) {
+		p := filepath.Join(dir, "base.yaml")
+		if err := os.WriteFile(p, []byte(baseYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("UI_OTHER_MAILBOX_LABEL", "Backup Mail")
+		cfg, err := Load(p, rolesPath)
+		if err != nil {
+			t.Fatalf("Load with plain env failed: %v", err)
+		}
+		if got := cfg.UI.Fields.OtherMailbox.Label.ToMap(); got["default"] != "Backup Mail" || len(got) != 1 {
+			t.Fatalf("unexpected plain env label: %+v", got)
+		}
+
+		t.Setenv("UI_OTHER_MAILBOX_LABEL", `{"en":"Personal Email","ru":"Личный e-mail"}`)
+		cfg, err = Load(p, rolesPath)
+		if err != nil {
+			t.Fatalf("Load with JSON env failed: %v", err)
+		}
+		got := cfg.UI.Fields.OtherMailbox.Label.ToMap()
+		if got["en"] != "Personal Email" || got["ru"] != "Личный e-mail" {
+			t.Fatalf("unexpected JSON env label: %+v", got)
+		}
+
+		t.Setenv("UI_OTHER_MAILBOX_LABEL", `{bad json}`)
+		if _, err := Load(p, rolesPath); err == nil || !strings.Contains(err.Error(), "UI_OTHER_MAILBOX_LABEL") {
+			t.Fatalf("expected invalid JSON env error, got %v", err)
+		}
+	})
+}

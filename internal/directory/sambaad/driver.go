@@ -55,6 +55,7 @@ func (d *Driver) Capabilities() directory.Capabilities {
 		SupportsAvatar:       true,
 		SupportsTelegram:     d.telegramSchema.Get().Supported,
 		SupportsMiddleName:   true,
+		SupportsOtherMailbox: true,
 	}
 }
 
@@ -277,7 +278,7 @@ func (d *Driver) resolveUserGroups(c *directory.Conn, userDN string, directMembe
 func (d *Driver) userAttrs(tg directory.SchemaAttrSupport) []string {
 	attrs := []string{
 		"dn", "cn", "sAMAccountName", "userPrincipalName", "displayName",
-		"givenName", "middleName", "sn", "mail", "telephoneNumber", "mobile", "title", "department",
+		"givenName", "middleName", "sn", "mail", "otherMailbox", "telephoneNumber", "mobile", "title", "department",
 		"company", "l", "description", "userAccountControl", "msDS-User-Account-Control-Computed",
 		"lockoutTime", "pwdLastSet", "accountExpires", "objectSid", "memberOf",
 		"isCriticalSystemObject", "servicePrincipalName",
@@ -328,8 +329,8 @@ func (d *Driver) ListUsers(ctx context.Context, q directory.UserQuery) (*directo
 			}
 			tgClause = "(" + attr + "=*" + esc + "*)"
 		}
-		filter += fmt.Sprintf("(|(sAMAccountName=*%s*)(cn=*%s*)(displayName=*%s*)(mail=*%s*)(givenName=*%s*)(middleName=*%s*)(sn=*%s*)(mobile=*%s*)(department=*%s*)(company=*%s*)(l=*%s*)(title=*%s*)%s)",
-			esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, tgClause)
+		filter += fmt.Sprintf("(|(sAMAccountName=*%s*)(cn=*%s*)(displayName=*%s*)(mail=*%s*)(otherMailbox=*%s*)(givenName=*%s*)(middleName=*%s*)(sn=*%s*)(mobile=*%s*)(department=*%s*)(company=*%s*)(l=*%s*)(title=*%s*)%s)",
+			esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, tgClause)
 	}
 	filter += ")"
 
@@ -468,6 +469,9 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 	username := strings.TrimSpace(in.Username)
 	if username == "" {
 		return nil, errors.New("username (sAMAccountName) is required")
+	}
+	if err := directory.ValidateEmail(in.OtherMailbox); err != nil {
+		return nil, err
 	}
 	cn := strings.TrimSpace(in.CN)
 	if cn == "" {
@@ -610,6 +614,7 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 	addOpt("middleName", in.MiddleName)
 	addOpt("sn", in.Surname)
 	addOpt("mail", in.Email)
+	addOpt("otherMailbox", in.OtherMailbox)
 	addOpt("telephoneNumber", in.TelephoneNumber)
 	addOpt("mobile", in.Mobile)
 	addOpt("title", in.Title)
@@ -715,6 +720,11 @@ func (d *Driver) UpdateUser(ctx context.Context, dn string, in directory.UpdateU
 			wantRename = true
 		}
 	}
+	if in.OtherMailbox != nil {
+		if err := directory.ValidateEmail(*in.OtherMailbox); err != nil {
+			return nil, err
+		}
+	}
 
 	c, err := d.cm.DialService(ctx)
 	if err != nil {
@@ -748,6 +758,7 @@ func (d *Driver) UpdateUser(ctx context.Context, dn string, in directory.UpdateU
 	apply("middleName", in.MiddleName)
 	apply("sn", in.Surname)
 	apply("mail", in.Email)
+	apply("otherMailbox", in.OtherMailbox)
 	apply("telephoneNumber", in.TelephoneNumber)
 	apply("mobile", in.Mobile)
 	apply("title", in.Title)
@@ -1665,6 +1676,7 @@ func (d *Driver) entryToUser(e *ldap.Entry) directory.User {
 		MiddleName:         e.GetAttributeValue("middleName"),
 		Surname:            e.GetAttributeValue("sn"),
 		Email:              e.GetAttributeValue("mail"),
+		OtherMailbox:       e.GetAttributeValue("otherMailbox"),
 		TelephoneNumber:    e.GetAttributeValue("telephoneNumber"),
 		Mobile:             e.GetAttributeValue("mobile"),
 		Title:              e.GetAttributeValue("title"),

@@ -57,6 +57,9 @@ const (
 
 	// MiddleNameAttribute is the LDAP attribute name for user middle names.
 	MiddleNameAttribute = "middleName"
+
+	// OtherMailboxAttribute is the LDAP attribute name for secondary user email addresses.
+	OtherMailboxAttribute = "otherMailbox"
 )
 
 // NewSchemaCache creates a TTL-bounded cache for a probed schema attribute.

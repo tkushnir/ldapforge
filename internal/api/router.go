@@ -360,6 +360,8 @@ func writeDirError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "invalid_avatar", err.Error())
 	case errors.Is(err, directory.ErrAvatarTooLarge):
 		writeError(w, http.StatusRequestEntityTooLarge, "avatar_too_large", err.Error())
+	case errors.Is(err, directory.ErrInvalidEmail):
+		writeError(w, http.StatusBadRequest, "invalid_email", err.Error())
 	case errors.Is(err, directory.ErrUnsupported):
 		writeError(w, http.StatusNotImplemented, "unsupported", err.Error())
 	default:

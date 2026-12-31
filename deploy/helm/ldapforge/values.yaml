@@ -120,6 +120,13 @@ config:
     maxSizePx: 290
     # Maximum stored payload in bytes (default 102400 = 100 KiB for Samba AD thumbnailPhoto).
     maxBytes: 102400
+  ui:
+    fields:
+      otherMailbox:
+        # Optional custom label for the otherMailbox user field.
+        # Accepts either a plain string ("Personal Email") or a locale map ({ en: "Personal Email", ru: "Личный e-mail" }).
+        # Leave null/empty to use built-in i18n defaults.
+        label: null
   guardrails:
     archiveOU: ""
     passwordMinLength: 14

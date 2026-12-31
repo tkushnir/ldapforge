@@ -121,6 +121,12 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if strings.TrimSpace(in.OtherMailbox) != "" {
+		if err := directory.ValidateEmail(in.OtherMailbox); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_email", err.Error())
+			return
+		}
+	}
 
 	if strings.TrimSpace(in.TargetOU) == "" {
 		if actor.Policy.DefaultUserOU != "" {
@@ -195,6 +201,12 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if in.OtherMailbox != nil && strings.TrimSpace(*in.OtherMailbox) != "" {
+		if err := directory.ValidateEmail(*in.OtherMailbox); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_email", err.Error())
+			return
+		}
+	}
 
 	// Enforce per-field RBAC editing restrictions.
 	changed := map[string]any{}
@@ -224,6 +236,7 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		!checkField("middleName", in.MiddleName) ||
 		!checkField("sn", in.Surname) ||
 		!checkField("mail", in.Email) ||
+		!checkField("otherMailbox", in.OtherMailbox) ||
 		!checkField("telephoneNumber", in.TelephoneNumber) ||
 		!checkField("mobile", in.Mobile) ||
 		!checkField("title", in.Title) ||
@@ -557,6 +570,9 @@ func maskUserFields(u directory.User, p *rbac.EffectivePolicy) directory.User {
 	}
 	if !p.IsFieldVisible("mail") {
 		u.Email = ""
+	}
+	if !p.IsFieldVisible("otherMailbox") {
+		u.OtherMailbox = ""
 	}
 	if !p.IsFieldVisible("telephoneNumber") {
 		u.TelephoneNumber = ""
