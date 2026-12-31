@@ -191,7 +191,9 @@
     "removeRole": "Удалить роль",
     "validateBtn": "Проверить на сервере",
     "validSuccess": "Конфигурация валидна и готова к деплою!",
+    "deployHint": "LDAPForge работает в stateless-режиме и загружает роли при старте. Скопируйте или скачайте YAML ниже и примените через Helm (rolesYAML в values.yaml), Docker (ROLES_FILE / ROLES_YAML) или Kubernetes ConfigMap (--roles=...), затем перезапустите под/контейнер.",
     "rawRolesYaml": "roles.yaml",
+    "helmValues": "Helm values.yaml",
     "k8sConfigMap": "Kubernetes ConfigMap",
     "downloadYaml": "Скачать YAML"
   },

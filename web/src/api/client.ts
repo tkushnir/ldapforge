@@ -355,9 +355,9 @@ export const api = {
   },
 
   rbacMatrix: () =>
-    apiFetch<{ roles: RoleDefinition[]; yaml: string; configmap_yaml: string }>('/api/v1/rbac/matrix'),
+    apiFetch<{ roles: RoleDefinition[]; yaml: string; helm_values_yaml?: string; configmap_yaml: string }>('/api/v1/rbac/matrix'),
   rbacValidate: (payload: { yaml?: string; roles?: RoleDefinition[] }) =>
-    apiFetch<{ valid: boolean; error?: string; roles?: RoleDefinition[]; yaml?: string; configmap_yaml?: string }>(
+    apiFetch<{ valid: boolean; error?: string; roles?: RoleDefinition[]; yaml?: string; helm_values_yaml?: string; configmap_yaml?: string }>(
       '/api/v1/rbac/validate',
       { method: 'POST', body: JSON.stringify(payload) },
     ),

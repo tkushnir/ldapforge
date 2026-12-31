@@ -593,7 +593,12 @@ func TestAPIUserGroupOUPOSIXAndRBACEndpoints(t *testing.T) {
 	if r.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on rbac matrix as admin, got %d", r.StatusCode)
 	}
+	var matrixRes map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&matrixRes)
 	r.Body.Close()
+	if helmYAML, _ := matrixRes["helm_values_yaml"].(string); !strings.HasPrefix(helmYAML, "rolesYAML: |\n  roles:\n") {
+		t.Fatalf("expected helm_values_yaml block in rbac matrix response, got %q", helmYAML)
+	}
 
 	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/rbac/validate", admCookies, admCSRF, map[string]string{"yaml": "roles: []"})
 	if r.StatusCode != http.StatusOK {

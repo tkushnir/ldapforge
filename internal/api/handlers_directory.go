@@ -438,9 +438,10 @@ func (s *Server) handleRBACMatrix(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"roles":          rc.Roles,
-		"yaml":           string(yamlBytes),
-		"configmap_yaml": wrapRolesConfigMap(string(yamlBytes)),
+		"roles":            rc.Roles,
+		"yaml":             string(yamlBytes),
+		"helm_values_yaml": wrapRolesHelmValues(string(yamlBytes)),
+		"configmap_yaml":   wrapRolesConfigMap(string(yamlBytes)),
 	})
 }
 
@@ -480,17 +481,35 @@ func (s *Server) handleRBACValidate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"valid":          true,
-		"roles":          rc.Roles,
-		"yaml":           string(out),
-		"configmap_yaml": wrapRolesConfigMap(string(out)),
+		"valid":            true,
+		"roles":            rc.Roles,
+		"yaml":             string(out),
+		"helm_values_yaml": wrapRolesHelmValues(string(out)),
+		"configmap_yaml":   wrapRolesConfigMap(string(out)),
 	})
+}
+
+func wrapRolesHelmValues(rolesYAML string) string {
+	var b strings.Builder
+	b.WriteString("rolesYAML: |\n")
+	for line := range strings.SplitSeq(strings.TrimRight(rolesYAML, "\n"), "\n") {
+		if line == "" {
+			b.WriteByte('\n')
+			continue
+		}
+		fmt.Fprintf(&b, "  %s\n", line)
+	}
+	return b.String()
 }
 
 func wrapRolesConfigMap(rolesYAML string) string {
 	var b strings.Builder
 	b.WriteString("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: ldapforge-roles\ndata:\n  roles.yaml: |\n")
 	for line := range strings.SplitSeq(strings.TrimRight(rolesYAML, "\n"), "\n") {
+		if line == "" {
+			b.WriteByte('\n')
+			continue
+		}
 		fmt.Fprintf(&b, "    %s\n", line)
 	}
 	return b.String()

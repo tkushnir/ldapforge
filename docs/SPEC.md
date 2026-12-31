@@ -5,21 +5,21 @@
 - **Role:** Administration console for LDAP / Samba AD users, groups, and Organizational Units.
 - **Explicitly Out of Scope:** End-user self-service (password reset, profile self-edit, self-registration invites, SMTP) is delegated to an external IdP (**Authentik** / **Authelia**).
 - **Stateless Operation:** No embedded or external database, no PersistentVolumeClaim. Configuration is supplied declaratively via Kubernetes `ConfigMap`/`Secret` or Docker environment variables (`*_FILE` supported for secrets).
-- **Single Directory per Instance:** One target directory per pod/container with multi-URI controller failover (`ldaps://dc1:636,ldaps://dc2:636`).
+- **Single Directory per Instance:** One target directory per pod/container with multi-URI controller failover (`ldaps://dc1:636,ldaps://dc2:636`, configurable `priority` default preserving read-your-own-writes or `round_robin`).
 - **Execution Identity:** All directory reads and mutations run under a dedicated **Service Account** after evaluating application-level RBAC. Every action records the real authenticated `actor`, `auth_method`, `roles`, `target_dn`, `changed_attrs` (secrets redacted), and `client_ip` to `stdout` as structured JSON.
 
-## 2. MVP Capabilities
+## 2. Implemented Capabilities
 
 | Area | Capabilities |
 |------|-------------|
-| **Directory Drivers** | `samba-ad` (primary), `openldap` (secondary), extensible registry for `lldap` and `freeipa` |
-| **Users** | Paged search/list (>1000 entries via RFC 2696), create, edit, password set/reset over mandatory TLS, CSPRNG password generator, move between OUs |
-| **Samba AD Specifics** | `unicodePwd` (UTF-16LE), `userAccountControl` (enable/disable, password never expires), `pwdLastSet=0` (must change at next logon), `accountExpires` (FILETIME), `lockoutTime` / `msDS-User-Account-Control-Computed` + Unlock |
-| **Groups** | List, create, edit, delete, manage membership from both User and Group views (`group` in AD; `groupOfNames` and `posixGroup` in OpenLDAP) |
-| **OU Tree** | Full OU navigation, create, rename, delete empty OU, move objects (`tree` mode); simplified fixed-OU form (`operator` mode) |
-| **POSIX / RFC2307** | Hybrid config (`disabled` for SSSD/RID vs `rfc2307`); auto-allocate next free UID/GID + directory-wide uniqueness check on manual & auto IDs |
+| **Directory Drivers** | `samba-ad` (primary), `openldap` (secondary), extensible registry for `lldap` and `freeipa`; single-connection read-after-write for multi-DC clusters |
+| **Users** | Paged search/list (>1000 entries via RFC 2696, status & POSIX filters), create, edit, password set/reset over mandatory TLS, CSPRNG password generator, move between OUs |
+| **Samba AD Specifics** | `unicodePwd` (UTF-16LE), `userAccountControl` (enable/disable, password never expires), `pwdLastSet=0` (must change at next logon), `accountExpires` (FILETIME), `lockoutTime` / `msDS-User-Account-Control-Computed` + Unlock, detailed `EntryAlreadyExists` conflict diagnostics |
+| **Groups** | Paged list, create, edit, delete, manage membership from both User and Group views (`group` in AD; `groupOfNames` and `posixGroup` in OpenLDAP) |
+| **OU Tree** | Full OU navigation with live user/group counts & pagination, create, rename, delete empty OU, move objects (`tree` mode); simplified fixed-OU form (`operator` mode) |
+| **POSIX / RFC2307** | Hybrid config (`disabled` for SSSD/RID vs `rfc2307`); auto-allocate next free UID/GID + directory-wide uniqueness checks; optional **User Private Group (`gidNumber = uidNumber`)** mode with cross-type collision checks for SSSD `auto_private_groups`; optional `msSFU30NisDomain` (`posix.nis_domain`) |
 | **Auth & Security** | OIDC (Auth Code + PKCE, group claims) + direct LDAP login; AES-256-GCM HttpOnly session cookie; CSRF double-submit; IP/username rate limiter with `TRUSTED_PROXIES`; mandatory TLS + custom CA |
-| **RBAC & UI Presets** | Built-in roles (`admin`, `helpdesk`, `readonly`) via env + custom declarative `roles.yaml` (`ui_mode`, allowed OUs, allowed/denied groups, field visibility/editability); in-app Role Matrix & Visual YAML Builder |
+| **RBAC & UI Presets** | Built-in roles (`admin`, `helpdesk`, `readonly`) via env + custom declarative `roles.yaml` (`ui_mode`, allowed OUs, allowed/denied groups, field visibility/editability); in-app Role Matrix & Visual YAML Builder exporting `roles.yaml`, `Helm values.yaml`, and Kubernetes `ConfigMap` |
 | **Guardrails** | Protected system objects (`Administrator`, `krbtgt`, `Domain Admins`, RID suffixes, service Bind DN, custom list); soft-disable + Archive OU default; name-confirmed Hard Delete for Admin |
 | **Observability & i18n** | JSON audit logs, `/healthz`, `/readyz`, opt-in Prometheus `/metrics` (`METRICS_ENABLED=false` default); EN + RU UI |
 

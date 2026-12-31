@@ -17,12 +17,36 @@ function splitList(val: string): string[] {
     .filter(Boolean);
 }
 
+function formatHelmValues(rolesYaml: string): string {
+  const body = rolesYaml
+    .trimEnd()
+    .split('\n')
+    .map((l) => (l === '' ? '' : `  ${l}`))
+    .join('\n');
+  return `rolesYAML: |\n${body}\n`;
+}
+
+function formatConfigMap(rolesYaml: string): string {
+  const body = rolesYaml
+    .trimEnd()
+    .split('\n')
+    .map((l) => (l === '' ? '' : `    ${l}`))
+    .join('\n');
+  return `apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: ldapforge-roles\ndata:\n  roles.yaml: |\n${body}\n`;
+}
+
 export function RolesPage() {
   const { t } = useTranslation();
   const [tab, setTab] = useState<'matrix' | 'builder'>('matrix');
-  const [exportFormat, setExportFormat] = useState<'raw' | 'configmap'>('raw');
+  const [exportFormat, setExportFormat] = useState<'raw' | 'helm' | 'configmap'>('raw');
   const [draftRoles, setDraftRoles] = useState<RoleDefinition[]>([]);
-  const [validation, setValidation] = useState<{ valid: boolean; error?: string; yaml?: string; configmap_yaml?: string } | null>(null);
+  const [validation, setValidation] = useState<{
+    valid: boolean;
+    error?: string;
+    yaml?: string;
+    helm_values_yaml?: string;
+    configmap_yaml?: string;
+  } | null>(null);
   const [copied, setCopied] = useState(false);
 
   const matrixQ = useQuery({
@@ -83,23 +107,29 @@ export function RolesPage() {
   };
 
   const handleValidate = async () => {
-    const res = await api.rbacValidate({ roles: draftRoles });
-    setValidation(res);
+    try {
+      const res = await api.rbacValidate({ roles: draftRoles });
+      setValidation(res);
+    } catch (err) {
+      setValidation({
+        valid: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   };
 
-  const activeYamlText =
-    tab === 'matrix'
-      ? exportFormat === 'raw'
-        ? matrixQ.data?.yaml ?? ''
-        : matrixQ.data?.configmap_yaml ?? ''
-      : exportFormat === 'raw'
-      ? validation?.yaml ?? previewYaml
-      : validation?.configmap_yaml ??
-        `apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: ldapforge-roles\ndata:\n  roles.yaml: |\n${previewYaml
-          .trimEnd()
-          .split('\n')
-          .map((l) => `    ${l}`)
-          .join('\n')}\n`;
+  const activeYamlText = (() => {
+    if (tab === 'matrix') {
+      const raw = matrixQ.data?.yaml ?? '';
+      if (exportFormat === 'raw') return raw;
+      if (exportFormat === 'helm') return matrixQ.data?.helm_values_yaml ?? (raw ? formatHelmValues(raw) : '');
+      return matrixQ.data?.configmap_yaml ?? (raw ? formatConfigMap(raw) : '');
+    }
+    const raw = validation?.yaml ?? previewYaml;
+    if (exportFormat === 'raw') return raw;
+    if (exportFormat === 'helm') return validation?.helm_values_yaml ?? formatHelmValues(raw);
+    return validation?.configmap_yaml ?? formatConfigMap(raw);
+  })();
 
   const copyYAML = async () => {
     await navigator.clipboard.writeText(activeYamlText);
@@ -112,7 +142,12 @@ export function RolesPage() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = exportFormat === 'raw' ? 'roles.yaml' : 'ldapforge-roles-configmap.yaml';
+    a.download =
+      exportFormat === 'raw'
+        ? 'roles.yaml'
+        : exportFormat === 'helm'
+        ? 'roles-values.yaml'
+        : 'ldapforge-roles-configmap.yaml';
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -371,7 +406,14 @@ export function RolesPage() {
               }`}
             >
               {validation.valid ? <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" /> : <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />}
-              <pre className="whitespace-pre-wrap font-sans text-xs">{validation.valid ? t('roles.validSuccess') : validation.error}</pre>
+              {validation.valid ? (
+                <div className="space-y-1 text-xs">
+                  <div className="font-semibold">{t('roles.validSuccess')}</div>
+                  <p className="text-emerald-700 leading-relaxed">{t('roles.deployHint')}</p>
+                </div>
+              ) : (
+                <pre className="whitespace-pre-wrap font-sans text-xs">{validation.error}</pre>
+              )}
             </div>
           )}
         </div>
@@ -380,7 +422,7 @@ export function RolesPage() {
       {/* YAML Export Panel */}
       <section className="rounded-xl border border-slate-200 bg-slate-900 text-slate-100 overflow-hidden shadow-2xs">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-4 py-2.5">
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <button
               type="button"
               onClick={() => setExportFormat('raw')}
@@ -389,6 +431,15 @@ export function RolesPage() {
               }`}
             >
               {t('roles.rawRolesYaml')}
+            </button>
+            <button
+              type="button"
+              onClick={() => setExportFormat('helm')}
+              className={`rounded px-2.5 py-1 text-xs font-medium ${
+                exportFormat === 'helm' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              {t('roles.helmValues')}
             </button>
             <button
               type="button"

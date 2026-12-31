@@ -429,6 +429,9 @@ func TestAPIRBACGuardrailsAndAuditRedaction(t *testing.T) {
 	if valid, _ := valRes["valid"].(bool); !valid {
 		t.Fatalf("expected valid=true, got %+v", valRes)
 	}
+	if helmYAML, _ := valRes["helm_values_yaml"].(string); !strings.HasPrefix(helmYAML, "rolesYAML: |\n  roles:\n") {
+		t.Fatalf("expected helm_values_yaml in validate response, got %q", helmYAML)
+	}
 }
 
 func TestAPIListPaginationBeyond200AndPOSIXFilter(t *testing.T) {

@@ -1,4 +1,4 @@
-.PHONY: all build build-web build-go test test-race test-integration lint docker-build helm-lint dev-up dev-down clean
+.PHONY: all build build-web build-go test test-web test-race test-integration lint docker-build helm-lint dev-up dev-down clean
 
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "none")
@@ -8,7 +8,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.bui
 all: build
 
 build-web:
-	cd web && npm ci && npm run typecheck && npm run build
+	cd web && npm ci && npm run lint && npm run typecheck && npm test && npm run build
 
 build-go:
 	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/ldapforge ./cmd/ldapforge
@@ -17,6 +17,9 @@ build: build-web build-go
 
 test:
 	go test -v ./...
+
+test-web:
+	cd web && npm test
 
 test-race:
 	go test -race -cover ./...

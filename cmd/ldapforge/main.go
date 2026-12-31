@@ -5,11 +5,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -32,27 +35,35 @@ var (
 )
 
 func main() {
-	os.Exit(run())
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-func run() int {
+func run(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("ldapforge", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
 	var (
-		configFile     = flag.String("config", "", "Path to config.yaml (optional, ENV overrides YAML)")
-		rolesFile      = flag.String("roles", "", "Path to roles.yaml (optional)")
-		validateConfig = flag.Bool("validate-config", false, "Validate configuration and exit")
-		healthcheck    = flag.Bool("healthcheck", false, "Probe local /healthz endpoint and exit (for Docker HEALTHCHECK)")
-		showVersion    = flag.Bool("version", false, "Print version information and exit")
+		configFile     = fs.String("config", "", "Path to config.yaml (optional, ENV overrides YAML)")
+		rolesFile      = fs.String("roles", "", "Path to roles.yaml (optional)")
+		validateConfig = fs.Bool("validate-config", false, "Validate configuration and exit")
+		healthcheck    = fs.Bool("healthcheck", false, "Probe local /healthz endpoint and exit (for Docker HEALTHCHECK)")
+		showVersion    = fs.Bool("version", false, "Print version information and exit")
 	)
-	flag.Parse()
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
 
 	if *showVersion {
-		_, _ = fmt.Fprintf(os.Stdout, "ldapforge %s (commit=%s, built=%s)\n", version, commit, buildDate)
+		_, _ = fmt.Fprintf(stdout, "ldapforge %s (commit=%s, built=%s)\n", version, commit, buildDate)
 		return 0
 	}
 
 	if *healthcheck {
-		if err := runHealthcheck(); err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "healthcheck failed: %v\n", err)
+		if err := runHealthcheck(os.Getenv("SERVER_ADDR")); err != nil {
+			_, _ = fmt.Fprintf(stderr, "healthcheck failed: %v\n", err)
 			return 1
 		}
 		return 0
@@ -60,12 +71,12 @@ func run() int {
 
 	cfg, err := config.Load(*configFile, *rolesFile)
 	if err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 1
 	}
 
 	if *validateConfig {
-		_, _ = fmt.Fprintf(os.Stdout, "Configuration valid (driver=%s, roles=%d, posix=%s, oidc=%v, metrics=%v)\n",
+		_, _ = fmt.Fprintf(stdout, "Configuration valid (driver=%s, roles=%d, posix=%s, oidc=%v, metrics=%v)\n",
 			cfg.LDAP.Driver, len(cfg.Roles), cfg.POSIX.Mode, cfg.Auth.OIDCEnabled, cfg.Metrics.Enabled)
 		return 0
 	}
@@ -73,6 +84,13 @@ func run() int {
 	logger := initLogger(cfg.Log)
 	slog.SetDefault(logger)
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	return runServer(ctx, cfg, logger)
+}
+
+func runServer(ctx context.Context, cfg *config.Config, logger *slog.Logger) int {
 	if cfg.POSIX.Mode == config.POSIXModeRFC2307 && cfg.POSIX.UserPrivateGroup && cfg.POSIX.RangesOverlap() {
 		logger.Warn("posix.user_private_group is enabled with overlapping UID and GID ranges; configure disjoint uid_min..uid_max and gid_min..gid_max ranges for SSSD auto_private_groups",
 			"uid_min", cfg.POSIX.UIDMin,
@@ -96,8 +114,8 @@ func run() int {
 
 	var oidcProvider *auth.OIDCProvider
 	if cfg.Auth.OIDCEnabled {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		oidcProvider, err = auth.NewOIDCProvider(ctx, cfg.Auth.OIDC)
+		oidcCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		oidcProvider, err = auth.NewOIDCProvider(oidcCtx, cfg.Auth.OIDC)
 		cancel()
 		if err != nil {
 			logger.Error("failed to initialize OIDC provider", "issuer", cfg.Auth.OIDC.IssuerURL, "error", err)
@@ -132,6 +150,13 @@ func run() int {
 		Version:  version,
 	})
 
+	lc := &net.ListenConfig{}
+	httpLn, err := lc.Listen(ctx, "tcp", cfg.Server.Addr)
+	if err != nil {
+		logger.Error("http server listen error", "addr", cfg.Server.Addr, "error", err)
+		return 1
+	}
+
 	httpServer := &http.Server{
 		Addr:         cfg.Server.Addr,
 		Handler:      srv.Handler(),
@@ -140,8 +165,17 @@ func run() int {
 		IdleTimeout:  cfg.Server.IdleTimeout,
 	}
 
-	var metricsServer *http.Server
+	var (
+		metricsServer *http.Server
+		wg            sync.WaitGroup
+	)
 	if cfg.Metrics.Enabled {
+		metricsLn, err := lc.Listen(ctx, "tcp", cfg.Metrics.Addr)
+		if err != nil {
+			_ = httpLn.Close()
+			logger.Error("metrics server listen error", "addr", cfg.Metrics.Addr, "error", err)
+			return 1
+		}
 		mux := http.NewServeMux()
 		mux.Handle("/metrics", metricsCollector.Handler())
 		mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -154,18 +188,18 @@ func run() int {
 			ReadTimeout:  10 * time.Second,
 			WriteTimeout: 10 * time.Second,
 		}
-		go func() {
-			logger.Info("metrics server listening", "addr", cfg.Metrics.Addr)
-			if err := metricsServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		wg.Go(func() {
+			logger.Info("metrics server listening", "addr", metricsLn.Addr().String())
+			if err := metricsServer.Serve(metricsLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				logger.Error("metrics server error", "error", err)
 			}
-		}()
+		})
 	}
 
 	errCh := make(chan error, 1)
-	go func() {
+	wg.Go(func() {
 		logger.Info("ldapforge server listening",
-			"addr", cfg.Server.Addr,
+			"addr", httpLn.Addr().String(),
 			"version", version,
 			"driver", cfg.LDAP.Driver,
 			"posix_mode", cfg.POSIX.Mode,
@@ -173,34 +207,35 @@ func run() int {
 			"oidc_auth", cfg.Auth.OIDCEnabled,
 			"metrics_enabled", cfg.Metrics.Enabled,
 		)
-		errCh <- httpServer.ListenAndServe()
-	}()
+		errCh <- httpServer.Serve(httpLn)
+	})
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-
+	exitCode := 0
 	select {
-	case sig := <-sigCh:
-		logger.Info("shutdown signal received", "signal", sig.String())
+	case <-ctx.Done():
+		logger.Info("shutdown signal received")
 	case err := <-errCh:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("http server error", "error", err)
-			return 1
+			exitCode = 1
 		}
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(shutdownCtx)
 	if metricsServer != nil {
 		_ = metricsServer.Shutdown(shutdownCtx)
 	}
-	logger.Info("ldapforge shutdown complete")
-	return 0
+	wg.Wait()
+	if exitCode == 0 {
+		logger.Info("ldapforge shutdown complete")
+	}
+	return exitCode
 }
 
-func runHealthcheck() error {
-	addr := strings.TrimSpace(os.Getenv("SERVER_ADDR"))
+func healthcheckURL(serverAddr string) string {
+	addr := strings.TrimSpace(serverAddr)
 	if addr == "" {
 		addr = ":8080"
 	}
@@ -211,10 +246,14 @@ func runHealthcheck() error {
 	if port == "" {
 		port = "8080"
 	}
+	return "http://" + net.JoinHostPort("127.0.0.1", port) + "/healthz"
+}
+
+func runHealthcheck(serverAddr string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+port+"/healthz", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthcheckURL(serverAddr), nil)
 	if err != nil {
 		return err
 	}
@@ -230,6 +269,10 @@ func runHealthcheck() error {
 }
 
 func initLogger(cfg config.LogConfig) *slog.Logger {
+	return initLoggerTo(cfg, os.Stdout)
+}
+
+func initLoggerTo(cfg config.LogConfig, w io.Writer) *slog.Logger {
 	var lvl slog.Level
 	switch strings.ToLower(strings.TrimSpace(cfg.Level)) {
 	case "debug":
@@ -243,7 +286,7 @@ func initLogger(cfg config.LogConfig) *slog.Logger {
 	}
 	opts := &slog.HandlerOptions{Level: lvl}
 	if strings.EqualFold(cfg.Format, "text") {
-		return slog.New(slog.NewTextHandler(os.Stdout, opts))
+		return slog.New(slog.NewTextHandler(w, opts))
 	}
-	return slog.New(slog.NewJSONHandler(os.Stdout, opts))
+	return slog.New(slog.NewJSONHandler(w, opts))
 }
