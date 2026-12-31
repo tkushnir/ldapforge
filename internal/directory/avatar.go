@@ -200,10 +200,7 @@ func resizeSquareNRGBA(src *image.NRGBA, dstSize int) *image.NRGBA {
 			sy1 = math.Min(float64(srcSize), sy0+1.0)
 		}
 		iy0 := int(math.Floor(sy0))
-		iy1 := min(srcSize-1, int(math.Ceil(sy1))-1)
-		if iy1 < iy0 {
-			iy1 = iy0
-		}
+		iy1 := max(iy0, min(srcSize-1, int(math.Ceil(sy1))-1))
 
 		for dx := range dstSize {
 			sx0 := float64(dx) * scale
@@ -213,10 +210,7 @@ func resizeSquareNRGBA(src *image.NRGBA, dstSize int) *image.NRGBA {
 				sx1 = math.Min(float64(srcSize), sx0+1.0)
 			}
 			ix0 := int(math.Floor(sx0))
-			ix1 := min(srcSize-1, int(math.Ceil(sx1))-1)
-			if ix1 < ix0 {
-				ix1 = ix0
-			}
+			ix1 := max(ix0, min(srcSize-1, int(math.Ceil(sx1))-1))
 
 			var sumR, sumG, sumB, sumA, totalW float64
 			for sy := iy0; sy <= iy1; sy++ {

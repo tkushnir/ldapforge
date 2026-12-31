@@ -252,9 +252,9 @@ func (d *Driver) ListUsers(ctx context.Context, q directory.UserQuery) (*directo
 	}
 
 	if len(users) > 0 {
-		avatarDNs := d.findAvatarDNs(c, base)
+		withAvatar := d.listAvatarObjects(c, base)
 		for i := range users {
-			if avatarDNs[strings.ToLower(users[i].DN)] {
+			if withAvatar[strings.ToLower(users[i].DN)] {
 				users[i].HasAvatar = true
 			}
 		}
@@ -284,7 +284,7 @@ func (d *Driver) GetUser(ctx context.Context, dn string) (*directory.User, error
 	return d.getUserOnConn(c, dn)
 }
 
-func (d *Driver) findAvatarDNs(c *directory.Conn, base string) map[string]bool {
+func (d *Driver) listAvatarObjects(c *directory.Conn, base string) map[string]bool {
 	req := ldap.NewSearchRequest(
 		base,
 		ldap.ScopeWholeSubtree,

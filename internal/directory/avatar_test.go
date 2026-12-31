@@ -112,9 +112,9 @@ func TestProcessAvatarTransparentPNGAndByteCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode output png: %v", err)
 	}
-	_, _, _, a := decoded.At(0, 0).RGBA()
-	if a != 0 {
-		t.Fatalf("expected top-left corner pixel to stay transparent (alpha=0), got %d", a)
+	px, ok := color.NRGBAModel.Convert(decoded.At(0, 0)).(color.NRGBA)
+	if !ok || px.A != 0 {
+		t.Fatalf("expected top-left corner pixel to stay transparent (alpha=0), got %+v", px)
 	}
 
 	// Noisy high-entropy PNG exceeding a tight maxBytes cap auto-downscales to fit.

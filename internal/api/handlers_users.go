@@ -584,7 +584,7 @@ func (s *Server) serveUserAvatar(w http.ResponseWriter, r *http.Request, dn stri
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(raw)
+	_, _ = w.Write(raw) //nolint:gosec // G705: raw image bytes served with sniffed image/* Content-Type and nosniff header
 }
 
 func (s *Server) handleSetUserAvatar(w http.ResponseWriter, r *http.Request) {
@@ -602,8 +602,7 @@ func (s *Server) handleSetUserAvatar(w http.ResponseWriter, r *http.Request) {
 
 	raw, err := readUploadedAvatarBytes(w, r)
 	if err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			writeError(w, http.StatusRequestEntityTooLarge, "avatar_too_large", "Uploaded image exceeds maximum raw upload size (8 MB)")
 			return
 		}
@@ -674,7 +673,7 @@ func readUploadedAvatarBytes(w http.ResponseWriter, r *http.Request) ([]byte, er
 	r.Body = http.MaxBytesReader(w, r.Body, maxAvatarUploadBytes)
 	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 	if strings.HasPrefix(ct, "multipart/form-data") {
-		if err := r.ParseMultipartForm(maxAvatarUploadBytes); err != nil {
+		if err := r.ParseMultipartForm(maxAvatarUploadBytes); err != nil { //nolint:gosec // G120: request body is bounded by http.MaxBytesReader above
 			return nil, fmt.Errorf("parse multipart upload: %w", err)
 		}
 		if r.MultipartForm != nil {

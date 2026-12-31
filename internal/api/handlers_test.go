@@ -767,7 +767,7 @@ func TestAPIAvatarLifecycleAndRBAC(t *testing.T) {
 			t.Fatalf("new put request: %v", err)
 		}
 		req.Header.Set("Content-Type", mw.FormDataContentType())
-		req.Header.Set("X-CSRF-Token", csrf)
+		req.Header.Set("X-Csrf-Token", csrf)
 		for _, c := range cookies {
 			req.AddCookie(c)
 		}
