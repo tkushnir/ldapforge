@@ -2,8 +2,8 @@ apiVersion: v2
 name: ldapforge
 description: Stateless Web-UI for Samba AD and OpenLDAP administration
 type: application
-version: 0.3.0
-appVersion: "0.3.0"
+version: 0.4.0
+appVersion: "0.4.0"
 home: https://github.com/tkushnir/ldapforge
 sources:
   - https://github.com/tkushnir/ldapforge

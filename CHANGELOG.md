@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-31
+
+### Added
+- **Extended User Profile Editing & Runtime LDAP Schema Discovery:**
+  - Full create/edit/search/RBAC support for `name` / `cn` (**Full Name (CN)**), `middleName` (**Middle Name**), `mobile` (**Mobile Phone**), `l` (**City**), `company` (added to default `helpdesk` editable fields and `ListUsers` search), and optional **`telegram`** (automatically shown only when defined in the directory schema).
+  - In-place RDN renaming via LDAP `ModifyDNRequest` when changing `cn` / `name` in Samba AD (atomically updating `DN`, `cn`, and `name` while preserving `objectSID`, `objectGUID`, password, attributes, and group memberships, enforcing protected-object guardrails, and automatically updating the User Detail route to the new `id`), and in-place `cn` attribute update in OpenLDAP.
+  - Runtime LDAP schema discovery module (`internal/directory/schema.go`) probing RootDSE → `subschemaSubentry` (RFC 4512 `attributeTypes` & `objectClasses`) and Samba AD `schemaNamingContext` with TTL caching, automatic `AUXILIARY objectClass` attachment in OpenLDAP when required, `supports_telegram` / `supports_middle_name` capability flags via `/api/v1/me`, and a `Telegram` capability badge on the Dashboard.
+  - Editable **`GECOS`** field inside the POSIX / RFC2307 section on Create User and User Detail pages with 7-bit ASCII (`IA5String`) validation, helper hint, and `clear_gecos` support to clear existing values.
+- **Avatar Modal Preload & Clear Workflow:**
+  - Opening **Change photo** on User Detail or Create User now preloads the current avatar directly into the cropper (via same-origin `fetch` with automatic JPEG / transparent PNG format detection for server avatars, and non-destructive preview loading for local `blob:` URLs) for immediate additional cropping, zooming, rotating, or re-encoding, plus drag-and-drop directly over the editor.
+  - Added **Clear image** button inside `AvatarUploadModal` with a **Restore current** undo option and explicit **Remove avatar** confirmation when clearing an existing photo.
+
 ## [0.3.0] - 2026-12-31
 
 ### Added
@@ -73,7 +85,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - English (`EN`) and Russian (`RU`) i18n dictionaries.
 - Multi-stage cross-compiling `Dockerfile` (`gcr.io/distroless/static-debian12:nonroot`, `linux/amd64` + `linux/arm64`), Kubernetes Helm chart (`deploy/helm/ldapforge`), standalone Docker Compose example, deterministic dev/integration test bench (`deploy/dev/`), and Woodpecker CI pipeline (`.woodpecker/build.yaml`).
 
-[Unreleased]: https://github.com/tkushnir/ldapforge/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/tkushnir/ldapforge/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/tkushnir/ldapforge/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/tkushnir/ldapforge/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/tkushnir/ldapforge/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/tkushnir/ldapforge/compare/v0.1.1...v0.1.2
