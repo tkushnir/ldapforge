@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-31
+
+### Added
+- **`otherMailbox` Support with Configurable Localized UI Label:**
+  - Single-value `otherMailbox` user attribute support across **Create User**, **User Detail**, and **Users search** (`ListUsers` LDAP filter) with strict email address validation on both frontend (`isValidEmail`) and backend (`directory.ValidateEmail` / `ErrInvalidEmail` → HTTP `400 invalid_email`), supporting clearing the field via an empty string.
+  - Built-in support in **Samba AD** (`supports_other_mailbox: true`) and automatic runtime schema discovery in **OpenLDAP** via `SchemaCache` / `ProbeSchemaAttributes` (attaching a compatible `AUXILIARY objectClass` when required and returning `ErrUnsupported` when absent from schema).
+  - Hybrid localized field label configuration via `ui.fields.other_mailbox.label` in `config.yaml`, `config.ui.fields.otherMailbox.label` in Helm `values.yaml` / `ConfigMap`, and `UI_OTHER_MAILBOX_LABEL` environment variable — accepts either a plain string (used for all locales) or a per-language map (`{ en: "...", ru: "..." }`, plus optional `default` key) exposed via `GET /api/v1/me` (`ui.fields.other_mailbox.label`) with live locale switching and fallback to built-in `i18next` defaults (`Other Mailbox` / `Дополнительный e-mail`).
+  - Full RBAC integration (`otherMailbox` in `visible_fields` / `editable_fields` / `required_fields`, added to the built-in `helpdesk` role's default editable list).
+- **Documentation:** Updated `README.md`, `docs/SPEC.md`, `docs/CONFIGURATION.md`, Helm `values.yaml`, and `deploy/docker/docker-compose.example.yml` to document `otherMailbox`, localized UI field customization, and recent `v0.4.x`–`v0.5.0` capabilities.
+
 ## [0.4.1] - 2026-12-31
 
 ### Changed
@@ -90,7 +100,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - English (`EN`) and Russian (`RU`) i18n dictionaries.
 - Multi-stage cross-compiling `Dockerfile` (`gcr.io/distroless/static-debian12:nonroot`, `linux/amd64` + `linux/arm64`), Kubernetes Helm chart (`deploy/helm/ldapforge`), standalone Docker Compose example, deterministic dev/integration test bench (`deploy/dev/`), and Woodpecker CI pipeline (`.woodpecker/build.yaml`).
 
-[Unreleased]: https://github.com/tkushnir/ldapforge/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/tkushnir/ldapforge/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/tkushnir/ldapforge/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/tkushnir/ldapforge/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/tkushnir/ldapforge/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/tkushnir/ldapforge/compare/v0.2.0...v0.3.0

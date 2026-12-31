@@ -169,6 +169,11 @@ config:
 UI_OTHER_MAILBOX_LABEL='{"en":"Personal Email","ru":"Личный e-mail"}'
 ```
 
+Validation, schema, and RBAC details:
+- **Strict email validation:** Non-empty `otherMailbox` values are strictly validated on both frontend and backend (plain `local@domain.tld` syntax, rejecting display names, missing TLD like `user@localhost`, spaces, and control characters). Submitting an empty string clears the attribute.
+- **Directory schema support:** Built into Samba AD (`supports_other_mailbox: true`); automatically discovered on OpenLDAP via runtime schema probing (`subschemaSubentry`), attaching a compatible `AUXILIARY objectClass` if needed and hiding the field when absent from the OpenLDAP schema.
+- **RBAC:** Controlled via attribute name `otherMailbox` in `fields.users.visible`, `fields.users.editable`, and `fields.users.required` (included in the built-in `helpdesk` role's default editable fields and covered by `"*"` for `admin`).
+
 ## OIDC Integration
 
 ### Authentik

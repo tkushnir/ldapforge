@@ -6,7 +6,8 @@ Packaged as a single static Go binary with an embedded React/TypeScript SPA insi
 
 ## Key Features
 
-- **Pluggable Directory Drivers:** First-class **Samba AD** (`unicodePwd` over TLS, UAC bitmask, lockout status & unlock, `accountExpires`, `pwdLastSet`, `objectSid`, `LDAP_MATCHING_RULE_IN_CHAIN`) and **OpenLDAP** (`inetOrgPerson`, RFC 3062 password modify, `posixGroup` & `groupOfNames`).
+- **Pluggable Directory Drivers:** First-class **Samba AD** (`unicodePwd` over TLS, UAC bitmask, lockout status & unlock, `accountExpires`, `pwdLastSet`, `objectSid`, `LDAP_MATCHING_RULE_IN_CHAIN`, in-place `cn`/`name` rename via `ModifyDN`) and **OpenLDAP** (`inetOrgPerson`, RFC 3062 password modify, `posixGroup` & `groupOfNames`), with runtime LDAP schema discovery for optional user attributes (`telegram`, `middleName`, `otherMailbox`).
+- **Rich User Profiles & Custom Field Labels:** Interactive JPEG/transparent PNG avatar crop & resize (`thumbnailPhoto` / `jpegPhoto`), full editable contact/organization fields including strictly validated `otherMailbox` with configurable plain or localized UI labels (`ui.fields.other_mailbox.label` / `UI_OTHER_MAILBOX_LABEL`), and `Organization` / `Built-in` scope filters.
 - **Stateless by Design:** Zero database, zero PVC, zero SMTP. Self-service password reset, registration, and MFA are cleanly delegated to **Authentik** or **Authelia**.
 - **Hybrid Authentication:** OIDC (Authorization Code + PKCE with group claims) and direct LDAP/AD login (primary or break-glass), with AES-256-GCM encrypted HttpOnly session cookies, CSRF double-submit protection, and in-memory IP + username rate limiting.
 - **Declarative RBAC & Adaptive UI:** Built-in roles (`Admin`, `Helpdesk`, `ReadOnly`) via environment variables, or custom roles via `roles.yaml` defining allowed OUs, assignable/denied groups, visible/editable fields, and UI mode (`tree` full OU explorer vs simplified `operator` form). Includes an in-app **Role Matrix viewer** and **Visual YAML Role Builder & Exporter**.
@@ -51,7 +52,7 @@ make helm-lint
 ## Documentation
 
 - [Specification & Roadmap](docs/SPEC.md)
-- [Configuration Reference (ENV, YAML, POSIX / SSSD UPG, roles.yaml, Authentik/Authelia OIDC)](docs/CONFIGURATION.md)
+- [Configuration Reference (ENV, YAML, POSIX / SSSD UPG, UI field labels, roles.yaml, Authentik/Authelia OIDC)](docs/CONFIGURATION.md)
 - [Samba AD Least-Privilege Service Account Delegation](docs/SAMBA_AD_DELEGATION.md)
 - [Standalone Docker Compose Example](deploy/docker/docker-compose.example.yml)
 - [Helm Chart](deploy/helm/ldapforge/values.yaml)
