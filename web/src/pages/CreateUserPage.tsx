@@ -1,11 +1,13 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, KeyRound, Sparkles, CheckCircle2, AlertCircle } from 'lucide-react';
-import { api, APIError, fieldAllowed, OUNode } from '../api/client';
+import { ArrowLeft, KeyRound, Sparkles, CheckCircle2, AlertCircle, Camera, Trash2 } from 'lucide-react';
+import { api, APIError, fieldAllowed, hasCap, OUNode } from '../api/client';
 import { useAuth } from '../auth/AuthContext';
 import { PasswordGeneratorModal } from '../components/PasswordGeneratorModal';
+import { UserAvatar } from '../components/UserAvatar';
+import { AvatarUploadModal, CroppedAvatarResult } from '../components/AvatarUploadModal';
 
 function flattenOUs(nodes: OUNode[]): OUNode[] {
   const out: OUNode[] = [];
@@ -53,8 +55,16 @@ export function CreateUserPage() {
   const [uidCheck, setUidCheck] = useState<'idle' | 'unique' | 'taken' | 'taken_group'>('idle');
 
   const [pwModalOpen, setPwModalOpen] = useState(false);
+  const [avatarModalOpen, setAvatarModalOpen] = useState(false);
+  const [pendingAvatar, setPendingAvatar] = useState<CroppedAvatarResult | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (pendingAvatar) URL.revokeObjectURL(pendingAvatar.previewUrl);
+    };
+  }, [pendingAvatar]);
 
   const ouTreeQ = useQuery({
     queryKey: ['ouTree'],
@@ -69,6 +79,10 @@ export function CreateUserPage() {
   if (!me) return null;
 
   const canEdit = (field: string) => fieldAllowed(me.policy.editable_fields, field);
+  const canSetAvatar =
+    Boolean(me.capabilities.supports_avatar) &&
+    hasCap(me.policy, 'users', 'update') &&
+    (canEdit('avatar') || canEdit('thumbnailPhoto') || canEdit('jpegPhoto'));
   const isReq = (field: string) => me.policy.required_fields?.some((f) => f.toLowerCase() === field.toLowerCase());
   const allOUs = ouTreeQ.data ? flattenOUs(ouTreeQ.data.tree) : [];
 
@@ -148,6 +162,9 @@ export function CreateUserPage() {
         }
       }
       const created = await api.createUser(payload);
+      if (pendingAvatar) {
+        await api.uploadUserAvatar(created.id, pendingAvatar.blob, pendingAvatar.filename);
+      }
       await qc.invalidateQueries({ queryKey: ['users'] });
       navigate(`/users/${created.id}`);
     } catch (err) {
@@ -179,6 +196,39 @@ export function CreateUserPage() {
         {/* Identity & Attributes */}
         <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs space-y-4">
           <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">{t('users.profileSection')}</h2>
+          {canSetAvatar && (
+            <div className="flex flex-wrap items-center gap-4 rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+              <UserAvatar
+                name={displayName || `${givenName} ${sn}`.trim()}
+                username={username}
+                src={pendingAvatar?.previewUrl ?? null}
+                size="lg"
+              />
+              <div className="space-y-1.5">
+                <div className="text-xs font-medium text-slate-700">{t('avatar.section')}</div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setAvatarModalOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    <Camera className="h-3.5 w-3.5" />
+                    <span>{pendingAvatar ? t('avatar.changeBtn') : t('avatar.uploadBtn')}</span>
+                  </button>
+                  {pendingAvatar && (
+                    <button
+                      type="button"
+                      onClick={() => setPendingAvatar(null)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>{t('avatar.removeBtn')}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
           <div className="grid gap-4 sm:grid-cols-2">
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-700">{t('users.username')} *</label>
@@ -539,6 +589,17 @@ export function CreateUserPage() {
         minLength={me.directory.password_min_length}
         onClose={() => setPwModalOpen(false)}
         onApply={(pw) => setPassword(pw)}
+      />
+
+      <AvatarUploadModal
+        open={avatarModalOpen}
+        maxSizePx={me.directory.avatar?.max_size_px ?? 290}
+        maxBytes={me.directory.avatar?.max_bytes ?? 102400}
+        onClose={() => setAvatarModalOpen(false)}
+        onConfirm={(res) => {
+          setPendingAvatar(res);
+          setAvatarModalOpen(false);
+        }}
       />
     </div>
   );

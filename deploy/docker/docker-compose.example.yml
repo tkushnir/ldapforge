@@ -43,7 +43,9 @@ services:
       ROLE_ADMIN_GROUPS: "LDAPForge-Admins,Domain Admins"
       ROLE_HELPDESK_GROUPS: "Helpdesk"
       ROLE_READONLY_GROUPS: "Directory-Auditors"
-      # Guardrails
+      # Guardrails & Avatars (Samba AD thumbnailPhoto / OpenLDAP jpegPhoto)
+      AVATAR_MAX_SIZE_PX: "290"
+      AVATAR_MAX_BYTES: "102400"
       ARCHIVE_OU: "OU=Disabled,DC=corp,DC=local"
       # Prometheus metrics are opt-in and disabled by default
       METRICS_ENABLED: "false"

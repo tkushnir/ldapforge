@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
@@ -127,7 +128,7 @@ func (s *Server) handleLDAPLogin(w http.ResponseWriter, r *http.Request) {
 		ClientIP:   clientIP,
 	})
 
-	writeJSON(w, http.StatusOK, s.buildMeResponse(&sess, policy))
+	writeJSON(w, http.StatusOK, s.buildMeResponse(r.Context(), &sess, policy))
 }
 
 func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
@@ -270,19 +271,80 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	actor := getActor(r)
-	writeJSON(w, http.StatusOK, s.buildMeResponse(actor.Session, actor.Policy))
+	writeJSON(w, http.StatusOK, s.buildMeResponse(r.Context(), actor.Session, actor.Policy))
 }
 
-func (s *Server) buildMeResponse(sess *auth.Session, policy any) map[string]any {
+func (s *Server) handleGetMyAvatar(w http.ResponseWriter, r *http.Request) {
+	actor := getActor(r)
+	dn := s.resolveSessionUserDN(r.Context(), actor.Session)
+	if dn == "" {
+		writeError(w, http.StatusNotFound, "not_found", directory.ErrNotFound.Error())
+		return
+	}
+	s.serveUserAvatar(w, r, dn)
+}
+
+func (s *Server) resolveSessionUserDN(ctx context.Context, sess *auth.Session) string {
+	if sess == nil {
+		return ""
+	}
+	if strings.TrimSpace(sess.DN) != "" {
+		return sess.DN
+	}
+	uname := strings.TrimSpace(sess.Username)
+	if uname == "" {
+		return ""
+	}
+	res, err := s.driver.ListUsers(ctx, directory.UserQuery{Search: uname, All: true})
+	if err != nil {
+		return ""
+	}
+	for _, u := range res.Items {
+		if strings.EqualFold(u.Username, uname) {
+			return u.DN
+		}
+	}
+	return ""
+}
+
+func (s *Server) buildMeResponse(ctx context.Context, sess *auth.Session, policy any) map[string]any {
+	userDN := s.resolveSessionUserDN(ctx, sess)
+	hasAvatar := false
+	avatarETag := ""
+	if userDN != "" {
+		if raw, _, err := s.driver.GetUserAvatar(ctx, userDN); err == nil && len(raw) > 0 {
+			hasAvatar = true
+			avatarETag = directory.AvatarETag(raw)
+		}
+	}
+
+	userMap := map[string]any{
+		"username":     sess.Username,
+		"display_name": sess.DisplayName,
+		"email":        sess.Email,
+		"dn":           userDN,
+		"auth_method":  sess.AuthMethod,
+		"groups":       sess.Groups,
+		"has_avatar":   hasAvatar,
+	}
+	if userDN != "" {
+		userMap["id"] = directory.EncodeDN(userDN)
+	}
+	if avatarETag != "" {
+		userMap["avatar_etag"] = avatarETag
+	}
+
+	maxSizePx := s.cfg.Avatar.MaxSizePx
+	if maxSizePx <= 0 {
+		maxSizePx = directory.DefaultAvatarMaxSizePx
+	}
+	maxBytes := s.cfg.Avatar.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = directory.DefaultAvatarMaxBytes
+	}
+
 	return map[string]any{
-		"user": map[string]any{
-			"username":     sess.Username,
-			"display_name": sess.DisplayName,
-			"email":        sess.Email,
-			"dn":           sess.DN,
-			"auth_method":  sess.AuthMethod,
-			"groups":       sess.Groups,
-		},
+		"user":         userMap,
 		"policy":       policy,
 		"capabilities": s.driver.Capabilities(),
 		"directory": map[string]any{
@@ -291,6 +353,10 @@ func (s *Server) buildMeResponse(sess *auth.Session, policy any) map[string]any 
 			"group_base_dn":       s.cfg.LDAP.GroupBaseDN,
 			"archive_ou":          s.cfg.Guardrails.ArchiveOU,
 			"password_min_length": s.cfg.Guardrails.PasswordMinLength,
+			"avatar": map[string]any{
+				"max_size_px": maxSizePx,
+				"max_bytes":   maxBytes,
+			},
 			"posix": map[string]any{
 				"mode":               s.cfg.POSIX.Mode,
 				"auto_allocate":      s.cfg.POSIX.AutoAllocate,

@@ -25,13 +25,21 @@ import (
 type mockDriver struct {
 	users          map[string]directory.User
 	groups         map[string]directory.Group
+	avatars        map[string][]byte
 	pingErr        error
 	lastCreateUser directory.CreateUserInput
 }
 
 func (m *mockDriver) Name() string { return "samba-ad" }
 func (m *mockDriver) Capabilities() directory.Capabilities {
-	return directory.Capabilities{DriverName: "samba-ad", SupportsUAC: true, SupportsLockout: true, SupportsOUTree: true, GroupKinds: []string{"ad_group"}}
+	return directory.Capabilities{
+		DriverName:      "samba-ad",
+		SupportsUAC:     true,
+		SupportsLockout: true,
+		SupportsOUTree:  true,
+		SupportsAvatar:  true,
+		GroupKinds:      []string{"ad_group"},
+	}
 }
 func (m *mockDriver) Ping(context.Context) error { return m.pingErr }
 func (m *mockDriver) AuthenticateUser(_ context.Context, username, password string) (*directory.AuthIdentity, error) {
@@ -118,6 +126,46 @@ func (m *mockDriver) DeleteUser(_ context.Context, dn string) error {
 }
 func (m *mockDriver) MoveObject(_ context.Context, dn, targetOU string) (string, error) {
 	return directory.FirstRDN(dn) + "," + targetOU, nil
+}
+func (m *mockDriver) GetUserAvatar(_ context.Context, dn string) ([]byte, string, error) {
+	raw, ok := m.avatars[dn]
+	if !ok || len(raw) == 0 {
+		return nil, "", directory.ErrNotFound
+	}
+	return raw, directory.DetectAvatarContentType(raw), nil
+}
+func (m *mockDriver) SetUserAvatar(_ context.Context, dn string, data []byte) error {
+	u, ok := m.users[dn]
+	if !ok {
+		return directory.ErrNotFound
+	}
+	if u.Protected {
+		return directory.ErrProtectedObject
+	}
+	if m.avatars == nil {
+		m.avatars = make(map[string][]byte)
+	}
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	m.avatars[dn] = cp
+	u.HasAvatar = true
+	u.AvatarETag = directory.AvatarETag(cp)
+	m.users[dn] = u
+	return nil
+}
+func (m *mockDriver) DeleteUserAvatar(_ context.Context, dn string) error {
+	u, ok := m.users[dn]
+	if !ok {
+		return directory.ErrNotFound
+	}
+	if u.Protected {
+		return directory.ErrProtectedObject
+	}
+	delete(m.avatars, dn)
+	u.HasAvatar = false
+	u.AvatarETag = ""
+	m.users[dn] = u
+	return nil
 }
 func (m *mockDriver) ListGroups(_ context.Context, q directory.GroupQuery) (*directory.PageResult[directory.Group], error) {
 	out := make([]directory.Group, 0, len(m.groups))

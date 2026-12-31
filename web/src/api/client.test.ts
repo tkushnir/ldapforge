@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { api, apiFetch, APIError, EffectivePolicy, fieldAllowed, hasCap } from './client';
+import { api, apiFetch, APIError, EffectivePolicy, fieldAllowed, hasCap, myAvatarUrl, userAvatarUrl } from './client';
 
 const samplePolicy: EffectivePolicy = {
   matched_roles: ['admin'],
@@ -117,5 +117,29 @@ describe('apiFetch and api helpers', () => {
     fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ type: 'gid', id: 10001, unique: true }), { status: 200 }));
     await api.checkPOSIXID('gid', 10001, 'dn-id');
     expect(fetchMock.mock.calls[2][0]).toBe('/api/v1/posix/check-id?type=gid&id=10001&exclude_id=dn-id');
+  });
+
+  it('uploads avatar via FormData with CSRF token and omits JSON Content-Type', async () => {
+    document.cookie = 'ldapforge_csrf=csrf-av-1; path=/';
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ has_avatar: true, avatar_etag: 'abc123', content_type: 'image/png', width: 290, height: 290, bytes: 1024 }), {
+        status: 200,
+      }),
+    );
+
+    const blob = new Blob(['png-data'], { type: 'image/png' });
+    const res = await api.uploadUserAvatar('user-1', blob, 'avatar.png');
+    expect(res.has_avatar).toBe(true);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe('/api/v1/users/user-1/avatar');
+    expect(init?.method).toBe('PUT');
+    expect(init?.body).toBeInstanceOf(FormData);
+    const headers = new Headers(init?.headers);
+    expect(headers.get('X-CSRF-Token')).toBe('csrf-av-1');
+    expect(headers.get('Content-Type')).toBeNull();
+
+    expect(userAvatarUrl('u/1', 'etag1')).toBe('/api/v1/users/u%2F1/avatar?v=etag1');
+    expect(myAvatarUrl('etag2')).toBe('/api/v1/me/avatar?v=etag2');
+    expect(myAvatarUrl()).toBe('/api/v1/me/avatar');
   });
 });

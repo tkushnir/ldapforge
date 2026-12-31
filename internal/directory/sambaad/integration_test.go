@@ -3,8 +3,12 @@
 package sambaad_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -275,6 +279,53 @@ func TestSambaADLiveIntegration(t *testing.T) {
 	// Verify non-empty OU deletion fails with ErrNotEmpty
 	if err := drv.DeleteOU(ctx, renamedDN); !errors.Is(err, directory.ErrNotEmpty) {
 		t.Fatalf("expected ErrNotEmpty deleting non-empty OU, got %v", err)
+	}
+
+	// Verify thumbnailPhoto avatar set, GetUser/ListUsers presence, GetUserAvatar, idempotent delete, and guardrail.
+	avatarImg := image.NewNRGBA(image.Rect(0, 0, 64, 64))
+	for y := range 64 {
+		for x := range 64 {
+			if x < 16 && y < 16 {
+				avatarImg.SetNRGBA(x, y, color.NRGBA{A: 0})
+			} else {
+				avatarImg.SetNRGBA(x, y, color.NRGBA{R: 16, G: 185, B: 129, A: 255})
+			}
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, avatarImg); err != nil {
+		t.Fatalf("encode live test png: %v", err)
+	}
+	processed, err := directory.ProcessAvatar(pngBuf.Bytes(), 290, 102400)
+	if err != nil {
+		t.Fatalf("ProcessAvatar failed: %v", err)
+	}
+	if err := drv.SetUserAvatar(ctx, "CN=Administrator,CN=Users,DC=lab,DC=local", processed.Data); !errors.Is(err, directory.ErrProtectedObject) {
+		t.Fatalf("expected ErrProtectedObject setting Administrator avatar, got %v", err)
+	}
+	if err := drv.SetUserAvatar(ctx, created.DN, processed.Data); err != nil {
+		t.Fatalf("SetUserAvatar failed: %v", err)
+	}
+	uWithAv, err := drv.GetUser(ctx, created.DN)
+	if err != nil || !uWithAv.HasAvatar || uWithAv.AvatarETag != processed.ETag {
+		t.Fatalf("expected HasAvatar=true and matching ETag after SetUserAvatar, got %+v (err=%v)", uWithAv, err)
+	}
+	listWithAv, err := drv.ListUsers(ctx, directory.UserQuery{BaseOU: renamedDN, Search: "inttest", All: true})
+	if err != nil || listWithAv.Total != 1 || !listWithAv.Items[0].HasAvatar {
+		t.Fatalf("expected ListUsers to flag HasAvatar=true via presence query, got %+v (err=%v)", listWithAv, err)
+	}
+	gotAv, gotCT, err := drv.GetUserAvatar(ctx, created.DN)
+	if err != nil || gotCT != "image/png" || !bytes.Equal(gotAv, processed.Data) {
+		t.Fatalf("GetUserAvatar mismatch: ct=%q len=%d wantLen=%d err=%v", gotCT, len(gotAv), len(processed.Data), err)
+	}
+	if err := drv.DeleteUserAvatar(ctx, created.DN); err != nil {
+		t.Fatalf("DeleteUserAvatar failed: %v", err)
+	}
+	if err := drv.DeleteUserAvatar(ctx, created.DN); err != nil {
+		t.Fatalf("second DeleteUserAvatar must be idempotent, got %v", err)
+	}
+	if _, _, err := drv.GetUserAvatar(ctx, created.DN); !errors.Is(err, directory.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after DeleteUserAvatar, got %v", err)
 	}
 
 	// 6. UAC flags, Password Reset, Unlock, Group membership, Archive Disable

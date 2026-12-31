@@ -1,7 +1,9 @@
 package api
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -13,6 +15,8 @@ import (
 	"github.com/tkushnir/ldapforge/internal/directory"
 	"github.com/tkushnir/ldapforge/internal/rbac"
 )
+
+const maxAvatarUploadBytes = 8 << 20 // 8 MiB raw upload cap before server-side resize/re-encode.
 
 func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	actor := getActor(r)
@@ -523,8 +527,168 @@ func maskUserFields(u directory.User, p *rbac.EffectivePolicy) directory.User {
 	if !p.IsFieldVisible("description") {
 		u.Description = ""
 	}
+	if !isAvatarVisible(p) {
+		u.HasAvatar = false
+		u.AvatarETag = ""
+	}
 	if !p.IsFieldVisible("posix") && !p.IsFieldVisible("uidNumber") {
 		u.POSIX = nil
 	}
 	return u
+}
+
+func isAvatarVisible(p *rbac.EffectivePolicy) bool {
+	if p == nil {
+		return false
+	}
+	return p.IsFieldVisible("avatar") || p.IsFieldVisible("thumbnailPhoto") || p.IsFieldVisible("jpegPhoto")
+}
+
+func isAvatarEditable(p *rbac.EffectivePolicy, dn string) bool {
+	if p == nil {
+		return false
+	}
+	return p.CanEditUserField(dn, "avatar") || p.CanEditUserField(dn, "thumbnailPhoto") || p.CanEditUserField(dn, "jpegPhoto")
+}
+
+func (s *Server) handleGetUserAvatar(w http.ResponseWriter, r *http.Request) {
+	actor := getActor(r)
+	dn, err := directory.DecodeDN(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", err.Error())
+		return
+	}
+	if !actor.Policy.CanUser(config.ActionRead, dn) || !isAvatarVisible(actor.Policy) {
+		writeError(w, http.StatusForbidden, "forbidden", "Insufficient permissions to view this user's avatar")
+		return
+	}
+	s.serveUserAvatar(w, r, dn)
+}
+
+func (s *Server) serveUserAvatar(w http.ResponseWriter, r *http.Request, dn string) {
+	start := time.Now()
+	raw, contentType, err := s.driver.GetUserAvatar(r.Context(), dn)
+	s.metrics.ObserveLDAP(s.driver.Name(), "get_user_avatar", err, time.Since(start))
+	if err != nil {
+		writeDirError(w, err)
+		return
+	}
+
+	etag := `"` + directory.AvatarETag(raw) + `"`
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	if r.Header.Get("If-None-Match") == etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
+func (s *Server) handleSetUserAvatar(w http.ResponseWriter, r *http.Request) {
+	actor := getActor(r)
+	dn, err := directory.DecodeDN(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", err.Error())
+		return
+	}
+	if !actor.Policy.CanUser(config.ActionUpdate, dn) || !isAvatarEditable(actor.Policy, dn) {
+		s.auditEvent(actor, "user.avatar.update", dn, nil, errDenied)
+		writeError(w, http.StatusForbidden, "forbidden", "Insufficient permissions to update this user's avatar")
+		return
+	}
+
+	raw, err := readUploadedAvatarBytes(w, r)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "avatar_too_large", "Uploaded image exceeds maximum raw upload size (8 MB)")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid_avatar", err.Error())
+		return
+	}
+	if len(raw) > maxAvatarUploadBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "avatar_too_large", "Uploaded image exceeds maximum raw upload size (8 MB)")
+		return
+	}
+
+	processed, err := directory.ProcessAvatar(raw, s.cfg.Avatar.MaxSizePx, s.cfg.Avatar.MaxBytes)
+	if err != nil {
+		s.auditEvent(actor, "user.avatar.update", dn, map[string]any{"raw_bytes": len(raw)}, err)
+		writeDirError(w, err)
+		return
+	}
+
+	start := time.Now()
+	err = s.driver.SetUserAvatar(r.Context(), dn, processed.Data)
+	s.metrics.ObserveLDAP(s.driver.Name(), "set_user_avatar", err, time.Since(start))
+	s.auditEvent(actor, "user.avatar.update", dn, map[string]any{
+		"content_type": processed.ContentType,
+		"width":        processed.Width,
+		"height":       processed.Height,
+		"bytes":        len(processed.Data),
+	}, err)
+	if err != nil {
+		writeDirError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"has_avatar":   true,
+		"avatar_etag":  processed.ETag,
+		"content_type": processed.ContentType,
+		"width":        processed.Width,
+		"height":       processed.Height,
+		"bytes":        len(processed.Data),
+	})
+}
+
+func (s *Server) handleDeleteUserAvatar(w http.ResponseWriter, r *http.Request) {
+	actor := getActor(r)
+	dn, err := directory.DecodeDN(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", err.Error())
+		return
+	}
+	if !actor.Policy.CanUser(config.ActionUpdate, dn) || !isAvatarEditable(actor.Policy, dn) {
+		s.auditEvent(actor, "user.avatar.delete", dn, nil, errDenied)
+		writeError(w, http.StatusForbidden, "forbidden", "Insufficient permissions to delete this user's avatar")
+		return
+	}
+
+	start := time.Now()
+	err = s.driver.DeleteUserAvatar(r.Context(), dn)
+	s.metrics.ObserveLDAP(s.driver.Name(), "delete_user_avatar", err, time.Since(start))
+	s.auditEvent(actor, "user.avatar.delete", dn, nil, err)
+	if err != nil {
+		writeDirError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"has_avatar": false})
+}
+
+func readUploadedAvatarBytes(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxAvatarUploadBytes)
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(maxAvatarUploadBytes); err != nil {
+			return nil, fmt.Errorf("parse multipart upload: %w", err)
+		}
+		if r.MultipartForm != nil {
+			defer func() { _ = r.MultipartForm.RemoveAll() }()
+		}
+		file, _, err := r.FormFile("file")
+		if err != nil {
+			file, _, err = r.FormFile("avatar")
+			if err != nil {
+				return nil, errors.New("missing multipart form field \"file\"")
+			}
+		}
+		defer func() { _ = file.Close() }()
+		return io.ReadAll(io.LimitReader(file, maxAvatarUploadBytes+1))
+	}
+	return io.ReadAll(io.LimitReader(r.Body, maxAvatarUploadBytes+1))
 }

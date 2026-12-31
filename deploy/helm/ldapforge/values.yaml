@@ -115,6 +115,11 @@ config:
     homeDirTemplate: "/home/{{.Username}}"
     defaultGID: 0
     nisDomain: ""
+  avatar:
+    # Target/maximum square resolution in pixels (32..1024; e.g. 290, 448, or 512).
+    maxSizePx: 290
+    # Maximum stored payload in bytes (default 102400 = 100 KiB for Samba AD thumbnailPhoto).
+    maxBytes: 102400
   guardrails:
     archiveOU: ""
     passwordMinLength: 14

@@ -9,8 +9,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
 	"log/slog"
 	"math/big"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -685,6 +690,179 @@ func TestAPIScopeFilteringUsersAndGroups(t *testing.T) {
 	if sysGroups.Total != 1 || sysGroups.Items[0].Name != "Domain Users" {
 		t.Fatalf("expected only Domain Users in system groups scope, got %+v", sysGroups)
 	}
+}
+
+func makeAPITestPNG(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, 64, 64))
+	for y := range 64 {
+		for x := range 64 {
+			if x < 16 && y < 16 {
+				img.SetNRGBA(x, y, color.NRGBA{R: 0, G: 0, B: 0, A: 0})
+			} else {
+				img.SetNRGBA(x, y, color.NRGBA{R: 59, G: 130, B: 246, A: 255})
+			}
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestAPIAvatarLifecycleAndRBAC(t *testing.T) {
+	var auditBuf bytes.Buffer
+	ts, drv := newTestServer(t, &auditBuf)
+
+	// Add Admin and protected Administrator to mock driver so /me/avatar and protected checks work.
+	adminDN := "CN=Admin,CN=Users,DC=lab,DC=local"
+	adminID := directory.EncodeDN(adminDN)
+	drv.users[adminDN] = directory.User{
+		DN: adminDN, ID: adminID, Username: "admin", DisplayName: "Admin", OU: "CN=Users,DC=lab,DC=local", Enabled: true,
+	}
+	aliceDN := "CN=alice,OU=Employees,DC=lab,DC=local"
+	aliceID := directory.EncodeDN(aliceDN)
+	protDN := "CN=Administrator,CN=Users,DC=lab,DC=local"
+	protID := directory.EncodeDN(protDN)
+	drv.users[protDN] = directory.User{
+		DN: protDN, ID: protID, Username: "Administrator", OU: "CN=Users,DC=lab,DC=local", Enabled: true, Protected: true, System: true,
+	}
+
+	admCookies, admCSRF := loginAs(t, ts.URL, "admin")
+	opCookies, opCSRF := loginAs(t, ts.URL, "hrop")
+
+	// /me exposes avatar configuration limits.
+	r := doReq(t, http.MethodGet, ts.URL+"/api/v1/me", admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /me, got %d", r.StatusCode)
+	}
+	var meRes map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&meRes)
+	r.Body.Close()
+	dirMap, ok := meRes["directory"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected directory map in /me, got %+v", meRes)
+	}
+	avCfg, ok := dirMap["avatar"].(map[string]any)
+	if !ok || avCfg["max_size_px"] == nil || avCfg["max_bytes"] == nil {
+		t.Fatalf("expected avatar config in /me, got %+v", dirMap)
+	}
+
+	// Upload multipart PNG avatar for Alice.
+	pngBytes := makeAPITestPNG(t)
+	uploadMultipart := func(targetURL string, cookies []*http.Cookie, csrf string, payload []byte) *http.Response {
+		t.Helper()
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		fw, err := mw.CreateFormFile("file", "avatar.png")
+		if err != nil {
+			t.Fatalf("create form file: %v", err)
+		}
+		_, _ = fw.Write(payload)
+		_ = mw.Close()
+
+		req, err := http.NewRequest(http.MethodPut, targetURL, &body)
+		if err != nil {
+			t.Fatalf("new put request: %v", err)
+		}
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.Header.Set("X-CSRF-Token", csrf)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("put avatar request: %v", err)
+		}
+		return resp
+	}
+
+	// Operator without avatar in editable_fields gets 403.
+	r = uploadMultipart(ts.URL+"/api/v1/users/"+aliceID+"/avatar", opCookies, opCSRF, pngBytes)
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 uploading avatar as operator without editable avatar field, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// Protected object cannot have avatar modified.
+	r = uploadMultipart(ts.URL+"/api/v1/users/"+protID+"/avatar", admCookies, admCSRF, pngBytes)
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 uploading avatar on protected object, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// Invalid image payload returns 400.
+	r = uploadMultipart(ts.URL+"/api/v1/users/"+aliceID+"/avatar", admCookies, admCSRF, []byte("not-a-png"))
+	if r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 uploading non-image payload, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	// Valid transparent PNG upload succeeds.
+	r = uploadMultipart(ts.URL+"/api/v1/users/"+aliceID+"/avatar", admCookies, admCSRF, pngBytes)
+	if r.StatusCode != http.StatusOK {
+		rawErr, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		t.Fatalf("expected 200 uploading avatar, got %d: %s", r.StatusCode, string(rawErr))
+	}
+	var upRes map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&upRes)
+	r.Body.Close()
+	if upRes["content_type"] != "image/png" || upRes["has_avatar"] != true {
+		t.Fatalf("unexpected upload response: %+v", upRes)
+	}
+
+	// GET returns PNG with ETag, and If-None-Match yields 304 Not Modified.
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/users/"+aliceID+"/avatar", admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusOK || r.Header.Get("Content-Type") != "image/png" {
+		t.Fatalf("expected 200 image/png, got status=%d ct=%q", r.StatusCode, r.Header.Get("Content-Type"))
+	}
+	etag := r.Header.Get("ETag")
+	r.Body.Close()
+	if etag == "" {
+		t.Fatal("expected non-empty ETag header")
+	}
+
+	req304, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/users/"+aliceID+"/avatar", nil)
+	req304.Header.Set("If-None-Match", etag)
+	for _, c := range admCookies {
+		req304.AddCookie(c)
+	}
+	r304, err := http.DefaultClient.Do(req304)
+	if err != nil {
+		t.Fatalf("304 request failed: %v", err)
+	}
+	r304.Body.Close()
+	if r304.StatusCode != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified, got %d", r304.StatusCode)
+	}
+
+	// Upload own avatar for admin and fetch via /api/v1/me/avatar.
+	r = uploadMultipart(ts.URL+"/api/v1/users/"+adminID+"/avatar", admCookies, admCSRF, pngBytes)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 uploading admin avatar, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/me/avatar", admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusOK || r.Header.Get("Content-Type") != "image/png" {
+		t.Fatalf("expected 200 image/png on /me/avatar, got status=%d ct=%q", r.StatusCode, r.Header.Get("Content-Type"))
+	}
+	r.Body.Close()
+
+	// Delete Alice's avatar and confirm subsequent GET returns 404.
+	r = doReq(t, http.MethodDelete, ts.URL+"/api/v1/users/"+aliceID+"/avatar", admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 deleting avatar, got %d", r.StatusCode)
+	}
+	r.Body.Close()
+
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/users/"+aliceID+"/avatar", admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 after deleting avatar, got %d", r.StatusCode)
+	}
+	r.Body.Close()
 }
 
 func TestAPIWriteDirErrorMappingAndSPARouting(t *testing.T) {

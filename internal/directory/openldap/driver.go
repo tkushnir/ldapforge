@@ -51,6 +51,7 @@ func (d *Driver) Capabilities() directory.Capabilities {
 		GroupKinds:           []string{GroupKindGroupOfNames, GroupKindPosixGroup},
 		SupportsOUTree:       true,
 		SupportsArchiveOU:    d.cfg.Guardrails.ArchiveOU != "",
+		SupportsAvatar:       true,
 	}
 }
 
@@ -250,6 +251,15 @@ func (d *Driver) ListUsers(ctx context.Context, q directory.UserQuery) (*directo
 		users = append(users, u)
 	}
 
+	if len(users) > 0 {
+		avatarDNs := d.findAvatarDNs(c, base)
+		for i := range users {
+			if avatarDNs[strings.ToLower(users[i].DN)] {
+				users[i].HasAvatar = true
+			}
+		}
+	}
+
 	sort.Slice(users, func(i, j int) bool {
 		return strings.ToLower(users[i].Username) < strings.ToLower(users[j].Username)
 	})
@@ -274,8 +284,30 @@ func (d *Driver) GetUser(ctx context.Context, dn string) (*directory.User, error
 	return d.getUserOnConn(c, dn)
 }
 
+func (d *Driver) findAvatarDNs(c *directory.Conn, base string) map[string]bool {
+	req := ldap.NewSearchRequest(
+		base,
+		ldap.ScopeWholeSubtree,
+		ldap.NeverDerefAliases,
+		0, 10, false,
+		"(&(objectClass=inetOrgPerson)(jpegPhoto=*))",
+		[]string{"1.1"},
+		nil,
+	)
+	entries, err := d.cm.SearchPaged(c, req)
+	if err != nil {
+		return nil
+	}
+	out := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		out[strings.ToLower(e.DN)] = true
+	}
+	return out
+}
+
 func (d *Driver) getUserOnConn(c *directory.Conn, dn string) (*directory.User, error) {
-	req := ldap.NewSearchRequest(dn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 10, false, "(objectClass=inetOrgPerson)", d.userAttrs(), nil)
+	attrs := append(d.userAttrs(), "jpegPhoto")
+	req := ldap.NewSearchRequest(dn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 10, false, "(objectClass=inetOrgPerson)", attrs, nil)
 	res, err := c.Search(req)
 	if err != nil {
 		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
@@ -689,6 +721,80 @@ func (d *Driver) moveObjectOnConn(c *directory.Conn, dn, targetOUDN string) (str
 		return "", fmt.Errorf("move object: %w", err)
 	}
 	return newDN, nil
+}
+
+func (d *Driver) GetUserAvatar(ctx context.Context, dn string) ([]byte, string, error) {
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	defer c.Close()
+
+	req := ldap.NewSearchRequest(dn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 10, false, "(objectClass=inetOrgPerson)", []string{"jpegPhoto"}, nil)
+	res, err := c.Search(req)
+	if err != nil {
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
+			return nil, "", directory.ErrNotFound
+		}
+		return nil, "", fmt.Errorf("get OpenLDAP user avatar: %w", err)
+	}
+	if len(res.Entries) == 0 {
+		return nil, "", directory.ErrNotFound
+	}
+	raw := res.Entries[0].GetRawAttributeValue("jpegPhoto")
+	if len(raw) == 0 {
+		return nil, "", directory.ErrNotFound
+	}
+	return raw, directory.DetectAvatarContentType(raw), nil
+}
+
+func (d *Driver) SetUserAvatar(ctx context.Context, dn string, data []byte) error {
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+
+	u, err := d.getUserOnConn(c, dn)
+	if err != nil {
+		return err
+	}
+	if d.guard.IsProtected(u.DN, u.Username, "") {
+		return directory.ErrProtectedObject
+	}
+
+	mod := ldap.NewModifyRequest(dn, nil)
+	mod.Replace("jpegPhoto", []string{string(data)})
+	if err := c.Modify(mod); err != nil {
+		return fmt.Errorf("set OpenLDAP user avatar: %w", err)
+	}
+	return nil
+}
+
+func (d *Driver) DeleteUserAvatar(ctx context.Context, dn string) error {
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+
+	u, err := d.getUserOnConn(c, dn)
+	if err != nil {
+		return err
+	}
+	if d.guard.IsProtected(u.DN, u.Username, "") {
+		return directory.ErrProtectedObject
+	}
+
+	mod := ldap.NewModifyRequest(dn, nil)
+	mod.Delete("jpegPhoto", nil)
+	if err := c.Modify(mod); err != nil {
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchAttribute) {
+			return nil
+		}
+		return fmt.Errorf("delete OpenLDAP user avatar: %w", err)
+	}
+	return nil
 }
 
 func (d *Driver) ListGroups(ctx context.Context, q directory.GroupQuery) (*directory.PageResult[directory.Group], error) {
@@ -1214,6 +1320,7 @@ func (d *Driver) entryToUser(e *ldap.Entry, groups []directory.GroupRef) directo
 	disabled := lockTime == ppolicyAdminLockTime || shadowExp == "1"
 	locked := lockTime != "" && lockTime != ppolicyAdminLockTime
 
+	rawAvatar := e.GetRawAttributeValue("jpegPhoto")
 	u := directory.User{
 		DN:              e.DN,
 		ID:              directory.EncodeDN(e.DN),
@@ -1233,6 +1340,8 @@ func (d *Driver) entryToUser(e *ldap.Entry, groups []directory.GroupRef) directo
 		Locked:          locked,
 		Protected:       d.guard.IsProtected(e.DN, uid, ""),
 		System:          strings.EqualFold(e.DN, d.cfg.LDAP.BindDN),
+		HasAvatar:       len(rawAvatar) > 0,
+		AvatarETag:      directory.AvatarETag(rawAvatar),
 		Groups:          groups,
 	}
 

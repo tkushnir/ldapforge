@@ -216,5 +216,29 @@
     "regenerate": "Regenerate",
     "usePassword": "Use Password",
     "oneTimeNotice": "Copy this password now — LDAPForge never stores plaintext passwords."
+  },
+  "avatar": {
+    "section": "User Avatar",
+    "modalTitle": "Upload & Crop Avatar",
+    "uploadBtn": "Upload photo",
+    "changeBtn": "Change photo",
+    "removeBtn": "Remove photo",
+    "dropHint": "Click to choose an image or drag and drop here",
+    "dragZoomHint": "Drag image to position, scroll or use slider to zoom",
+    "limitsHint": "JPEG / PNG (transparent) · auto-scaled up to {{px}}×{{px}} px and ≤ {{kb}} KB",
+    "zoom": "Zoom",
+    "zoomIn": "Zoom in",
+    "zoomOut": "Zoom out",
+    "reset": "Reset",
+    "changeImage": "Choose another file",
+    "outputFormat": "Output format",
+    "pngTransparent": "PNG (transparent)",
+    "apply": "Save avatar",
+    "saving": "Saving...",
+    "updated": "Avatar updated successfully",
+    "deleted": "Avatar removed",
+    "unsupportedFormat": "Unsupported image format. Please choose a JPEG, PNG, or WebP file.",
+    "fileTooLarge": "Image file is too large (maximum 8 MB before crop).",
+    "loadError": "Could not load the selected image file."
   }
 }

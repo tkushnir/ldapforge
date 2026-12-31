@@ -103,12 +103,16 @@ func (s *Server) Handler() http.Handler {
 			priv.Use(s.requireCSRF)
 
 			priv.Get("/me", s.handleMe)
+			priv.Get("/me/avatar", s.handleGetMyAvatar)
 
 			// Users
 			priv.Get("/users", s.handleListUsers)
 			priv.Post("/users", s.handleCreateUser)
 			priv.Get("/users/{id}", s.handleGetUser)
 			priv.Patch("/users/{id}", s.handleUpdateUser)
+			priv.Get("/users/{id}/avatar", s.handleGetUserAvatar)
+			priv.Put("/users/{id}/avatar", s.handleSetUserAvatar)
+			priv.Delete("/users/{id}/avatar", s.handleDeleteUserAvatar)
 			priv.Post("/users/{id}/password", s.handleResetPassword)
 			priv.Patch("/users/{id}/uac", s.handleUpdateUAC)
 			priv.Post("/users/{id}/unlock", s.handleUnlockUser)
@@ -157,7 +161,7 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -352,6 +356,10 @@ func writeDirError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnprocessableEntity, "password_policy", err.Error())
 	case errors.Is(err, directory.ErrNotEmpty):
 		writeError(w, http.StatusConflict, "ou_not_empty", err.Error())
+	case errors.Is(err, directory.ErrInvalidAvatar):
+		writeError(w, http.StatusBadRequest, "invalid_avatar", err.Error())
+	case errors.Is(err, directory.ErrAvatarTooLarge):
+		writeError(w, http.StatusRequestEntityTooLarge, "avatar_too_large", err.Error())
 	case errors.Is(err, directory.ErrUnsupported):
 		writeError(w, http.StatusNotImplemented, "unsupported", err.Error())
 	default:

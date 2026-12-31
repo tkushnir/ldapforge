@@ -17,12 +17,15 @@ import {
   Sparkles,
   CheckCircle2,
   AlertCircle,
+  Camera,
 } from 'lucide-react';
-import { api, APIError, hasCap, fieldAllowed, OUNode } from '../api/client';
+import { api, APIError, hasCap, fieldAllowed, OUNode, userAvatarUrl } from '../api/client';
 import { useAuth } from '../auth/AuthContext';
 import { PasswordGeneratorModal } from '../components/PasswordGeneratorModal';
 import { ConfirmDeleteModal } from '../components/ConfirmDeleteModal';
 import { DnText } from '../components/DnText';
+import { UserAvatar } from '../components/UserAvatar';
+import { AvatarUploadModal, CroppedAvatarResult } from '../components/AvatarUploadModal';
 
 function flattenOUs(nodes: OUNode[]): OUNode[] {
   const out: OUNode[] = [];
@@ -87,6 +90,9 @@ export function UserDetailPage() {
   const [moveTargetOU, setMoveTargetOU] = useState('');
   const [moveToArchive, setMoveToArchive] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [avatarModalOpen, setAvatarModalOpen] = useState(false);
+  const [avatarError, setAvatarError] = useState<string | null>(null);
+  const [avatarBusy, setAvatarBusy] = useState(false);
 
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -133,6 +139,36 @@ export function UserDetailPage() {
 
   const isVisible = (f: string) => fieldAllowed(me.policy.visible_fields, f);
   const isEditable = (f: string) => canUpdate && fieldAllowed(me.policy.editable_fields, f);
+  const canEditAvatar =
+    Boolean(me.capabilities.supports_avatar) &&
+    canUpdate &&
+    !u.protected &&
+    (isEditable('avatar') || isEditable('thumbnailPhoto') || isEditable('jpegPhoto'));
+
+  const handleUploadAvatar = async (result: CroppedAvatarResult) => {
+    setAvatarError(null);
+    setAvatarBusy(true);
+    try {
+      await api.uploadUserAvatar(id, result.blob, result.filename);
+      await qc.invalidateQueries({ queryKey: ['user', id] });
+      await qc.invalidateQueries({ queryKey: ['users'] });
+      await qc.invalidateQueries({ queryKey: ['me'] });
+      setAvatarModalOpen(false);
+      setNotice({ kind: 'ok', text: t('avatar.updated') });
+    } catch (e) {
+      setAvatarError(e instanceof APIError ? e.message : String(e));
+    } finally {
+      URL.revokeObjectURL(result.previewUrl);
+      setAvatarBusy(false);
+    }
+  };
+
+  const handleDeleteAvatar = async () => {
+    await runAction(async () => {
+      await api.deleteUserAvatar(id);
+      await qc.invalidateQueries({ queryKey: ['me'] });
+    }, t('avatar.deleted'));
+  };
 
   const runAction = async (fn: () => Promise<void>, successText: string) => {
     setNotice(null);
@@ -238,6 +274,28 @@ export function UserDetailPage() {
           <Link to="/users" className="mt-1 shrink-0 rounded-lg border border-slate-200 bg-white p-2 text-slate-600 hover:bg-slate-50">
             <ArrowLeft className="h-4 w-4" />
           </Link>
+          <div className="relative shrink-0">
+            <UserAvatar
+              name={u.display_name}
+              username={u.username}
+              src={u.has_avatar ? userAvatarUrl(u.id, u.avatar_etag) : null}
+              size="lg"
+            />
+            {canEditAvatar && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAvatarError(null);
+                  setAvatarModalOpen(true);
+                }}
+                title={u.has_avatar ? t('avatar.changeBtn') : t('avatar.uploadBtn')}
+                aria-label={u.has_avatar ? t('avatar.changeBtn') : t('avatar.uploadBtn')}
+                className="absolute -bottom-1 -right-1 flex h-7 w-7 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-700 shadow-xs hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
+              >
+                <Camera className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-2xl font-bold text-slate-900">{u.display_name || u.username}</h1>
@@ -264,6 +322,33 @@ export function UserDetailPage() {
               <DnText dn={u.dn} />
             </p>
             {u.object_sid && <p className="font-mono text-[11px] text-slate-400">SID: {u.object_sid}</p>}
+            {canEditAvatar && (
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setAvatarError(null);
+                    setAvatarModalOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  <Camera className="h-3.5 w-3.5" />
+                  <span>{u.has_avatar ? t('avatar.changeBtn') : t('avatar.uploadBtn')}</span>
+                </button>
+                {u.has_avatar && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleDeleteAvatar}
+                    className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-white px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>{t('avatar.removeBtn')}</span>
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
@@ -762,6 +847,19 @@ export function UserDetailPage() {
         isSubmitting={busy}
         onClose={() => setDeleteOpen(false)}
         onConfirm={handleDelete}
+      />
+
+      <AvatarUploadModal
+        open={avatarModalOpen}
+        maxSizePx={me.directory.avatar?.max_size_px ?? 290}
+        maxBytes={me.directory.avatar?.max_bytes ?? 102400}
+        busy={avatarBusy}
+        error={avatarError}
+        onClose={() => {
+          setAvatarError(null);
+          setAvatarModalOpen(false);
+        }}
+        onConfirm={handleUploadAvatar}
       />
     </div>
   );

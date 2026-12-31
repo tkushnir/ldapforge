@@ -313,6 +313,8 @@ func TestConfigValidateAggregatesErrors(t *testing.T) {
 	cfg.Auth.OIDCEnabled = false
 	cfg.Server.TrustedProxies = []string{"not-an-ip", "10.0.0.0/99"}
 	cfg.Guardrails.PasswordMinLength = 4
+	cfg.Avatar.MaxSizePx = 16
+	cfg.Avatar.MaxBytes = 1024
 
 	err := cfg.Validate()
 	if err == nil {
@@ -329,6 +331,8 @@ func TestConfigValidateAggregatesErrors(t *testing.T) {
 		"ldap.bind_password",
 		"ldap.page_size",
 		"posix.mode",
+		"avatar.max_size_px",
+		"avatar.max_bytes",
 		"session_secret",
 		"session_ttl",
 		"at least one authentication method",

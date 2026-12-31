@@ -13,7 +13,7 @@
 | Area | Capabilities |
 |------|-------------|
 | **Directory Drivers** | `samba-ad` (primary), `openldap` (secondary), extensible registry for `lldap` and `freeipa`; single-connection read-after-write for multi-DC clusters |
-| **Users** | Paged search/list (>1000 entries via RFC 2696, status & POSIX filters), create, edit, password set/reset over mandatory TLS, CSPRNG password generator, move between OUs |
+| **Users** | Paged search/list (>1000 entries via RFC 2696, status, POSIX & organization/system scope filters), create, edit, password set/reset over mandatory TLS, CSPRNG password generator, move between OUs, interactive avatar upload/crop/resize (JPEG & transparent PNG stored in AD `thumbnailPhoto` / OpenLDAP `jpegPhoto`) |
 | **Samba AD Specifics** | `unicodePwd` (UTF-16LE), `userAccountControl` (enable/disable, password never expires), `pwdLastSet=0` (must change at next logon), `accountExpires` (FILETIME), `lockoutTime` / `msDS-User-Account-Control-Computed` + Unlock, detailed `EntryAlreadyExists` conflict diagnostics |
 | **Groups** | Paged list, create, edit, delete, manage membership from both User and Group views (`group` in AD; `groupOfNames` and `posixGroup` in OpenLDAP) |
 | **OU Tree** | Full OU navigation with live user/group counts & pagination, create, rename, delete empty OU, move objects (`tree` mode); simplified fixed-OU form (`operator` mode) |
@@ -25,7 +25,6 @@
 
 ## 3. Phase 2 Roadmap
 
-- User avatar upload with client-side crop & resize (`thumbnailPhoto` in Samba AD / `jpegPhoto` in OpenLDAP)
 - Advanced AD group management (Security vs Distribution, Global / Domain Local / Universal scopes, nested group editor, `primaryGroupID`)
 - Admin `raw` LDAP Browser & raw attribute editor
 - `.LDIF` export and AD-safe import (filtering constructed/system attributes)

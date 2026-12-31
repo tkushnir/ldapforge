@@ -37,16 +37,20 @@ export interface Capabilities {
   group_kinds: string[];
   supports_ou_tree: boolean;
   supports_archive_ou: boolean;
+  supports_avatar?: boolean;
 }
 
 export interface MeResponse {
   user: {
+    id?: string;
     username: string;
     display_name: string;
     email: string;
     dn: string;
     auth_method: string;
     groups: string[];
+    has_avatar?: boolean;
+    avatar_etag?: string;
   };
   policy: EffectivePolicy;
   capabilities: Capabilities;
@@ -56,6 +60,10 @@ export interface MeResponse {
     group_base_dn: string;
     archive_ou: string;
     password_min_length: number;
+    avatar?: {
+      max_size_px: number;
+      max_bytes: number;
+    };
     posix: {
       mode: string;
       auto_allocate: boolean;
@@ -119,8 +127,19 @@ export interface User {
   object_sid?: string;
   protected: boolean;
   system?: boolean;
+  has_avatar?: boolean;
+  avatar_etag?: string;
   groups?: GroupRef[];
   posix?: POSIXUser | null;
+}
+
+export interface AvatarUploadResponse {
+  has_avatar: boolean;
+  avatar_etag: string;
+  content_type: string;
+  width: number;
+  height: number;
+  bytes: number;
 }
 
 export interface Group {
@@ -207,7 +226,7 @@ function getCookie(name: string): string {
 
 export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
-  if (init.body && !headers.has('Content-Type')) {
+  if (init.body && !(init.body instanceof FormData) && !(init.body instanceof Blob) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
   const method = (init.method ?? 'GET').toUpperCase();
@@ -271,6 +290,16 @@ export const api = {
     apiFetch<User>('/api/v1/users', { method: 'POST', body: JSON.stringify(payload) }),
   updateUser: (id: string, payload: Record<string, unknown>) =>
     apiFetch<User>(`/api/v1/users/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  uploadUserAvatar: (id: string, blob: Blob, filename = 'avatar.jpg') => {
+    const fd = new FormData();
+    fd.append('file', blob, filename);
+    return apiFetch<AvatarUploadResponse>(`/api/v1/users/${encodeURIComponent(id)}/avatar`, {
+      method: 'PUT',
+      body: fd,
+    });
+  },
+  deleteUserAvatar: (id: string) =>
+    apiFetch<{ has_avatar: boolean }>(`/api/v1/users/${encodeURIComponent(id)}/avatar`, { method: 'DELETE' }),
   resetPassword: (id: string, password: string, mustChange: boolean) =>
     apiFetch<{ status: string }>(`/api/v1/users/${encodeURIComponent(id)}/password`, {
       method: 'POST',
@@ -378,4 +407,13 @@ export function fieldAllowed(list: string[] | undefined, name: string): boolean 
   if (!list || list.length === 0) return false;
   const lower = name.toLowerCase();
   return list.some((f) => f === '*' || f.toLowerCase() === lower);
+}
+
+export function userAvatarUrl(id: string, etag?: string): string {
+  const base = `/api/v1/users/${encodeURIComponent(id)}/avatar`;
+  return etag ? `${base}?v=${encodeURIComponent(etag)}` : base;
+}
+
+export function myAvatarUrl(etag?: string): string {
+  return etag ? `/api/v1/me/avatar?v=${encodeURIComponent(etag)}` : '/api/v1/me/avatar';
 }

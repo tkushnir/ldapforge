@@ -12,7 +12,8 @@ import {
   Server,
 } from 'lucide-react';
 import { useAuth } from '../auth/AuthContext';
-import { hasCap } from '../api/client';
+import { hasCap, myAvatarUrl } from '../api/client';
+import { UserAvatar } from './UserAvatar';
 
 export function AppLayout() {
   const { t, i18n } = useTranslation();
@@ -142,9 +143,17 @@ export function AppLayout() {
               <Languages className="h-3.5 w-3.5" />
               <span>{i18n.language.toUpperCase()}</span>
             </button>
-            <div className="text-right leading-tight">
-              <div className="text-sm font-medium text-slate-900">{me.user.display_name || me.user.username}</div>
-              <div className="font-mono text-[11px] text-slate-500">{me.user.username}</div>
+            <div className="flex items-center gap-2.5">
+              <UserAvatar
+                name={me.user.display_name}
+                username={me.user.username}
+                src={me.user.has_avatar ? myAvatarUrl(me.user.avatar_etag) : null}
+                size="sm"
+              />
+              <div className="text-right leading-tight">
+                <div className="text-sm font-medium text-slate-900">{me.user.display_name || me.user.username}</div>
+                <div className="font-mono text-[11px] text-slate-500">{me.user.username}</div>
+              </div>
             </div>
             <button
               type="button"

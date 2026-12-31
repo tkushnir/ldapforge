@@ -142,6 +142,9 @@ export function DashboardPage() {
                 {me.capabilities.posix_enabled && me.directory.posix.user_private_group && (
                   <span className="rounded bg-emerald-50 px-2 py-0.5 text-xs text-emerald-700">UPG (GID=UID)</span>
                 )}
+                {me.capabilities.supports_avatar && (
+                  <span className="rounded bg-sky-50 px-2 py-0.5 text-xs text-sky-700">Avatars</span>
+                )}
                 {me.capabilities.group_kinds.map((k) => (
                   <span key={k} className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700">{k}</span>
                 ))}

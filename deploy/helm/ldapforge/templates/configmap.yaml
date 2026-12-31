@@ -48,6 +48,9 @@ data:
       home_dir_template: {{ .Values.config.posix.homeDirTemplate | quote }}
       default_gid: {{ .Values.config.posix.defaultGID }}
       nis_domain: {{ .Values.config.posix.nisDomain | default "" | quote }}
+    avatar:
+      max_size_px: {{ .Values.config.avatar.maxSizePx | default 290 }}
+      max_bytes: {{ .Values.config.avatar.maxBytes | default 102400 }}
     guardrails:
       archive_ou: {{ .Values.config.guardrails.archiveOU | quote }}
       password_min_length: {{ .Values.config.guardrails.passwordMinLength }}

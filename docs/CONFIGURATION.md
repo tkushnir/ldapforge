@@ -42,6 +42,8 @@ Use `ldapforge --validate-config` to verify configuration before deployment.
 | `POSIX_DEFAULT_SHELL` | `/bin/bash` | Default `loginShell` |
 | `POSIX_HOME_DIR_TEMPLATE` | `/home/{{.Username}}` | Template for `unixHomeDirectory` / `homeDirectory` |
 | `POSIX_NIS_DOMAIN` | `""` | Optional Samba AD `msSFU30NisDomain` value written alongside RFC2307 POSIX attributes |
+| `AVATAR_MAX_SIZE_PX` | `290` | Target/maximum square avatar resolution in pixels (`32`..`1024`, e.g. `290`, `448`, `512`) |
+| `AVATAR_MAX_BYTES` | `102400` | Maximum stored avatar size in bytes (`8192`..`2097152`; default `100 KiB` matches Samba AD `thumbnailPhoto` schema limit; both JPEG and transparent PNG are supported with automatic re-encoding/downscaling to stay within the limit) |
 | `PROTECTED_OBJECTS` | `""` | Extra comma-separated protected DNs, names, or SID suffixes (e.g. `-1105`) |
 | `ARCHIVE_OU` | `""` | Optional Archive OU to move soft-disabled users into |
 | `PASSWORD_MIN_LENGTH` | `14` | Minimum length offered by the UI password generator |

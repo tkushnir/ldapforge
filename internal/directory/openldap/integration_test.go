@@ -3,8 +3,12 @@
 package openldap_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -323,6 +327,50 @@ func TestOpenLDAPLiveIntegration(t *testing.T) {
 	// Guardrail: protected bindDN object cannot be moved or deleted.
 	if _, err := drv.MoveObject(ctx, "cn=admin,dc=lab,dc=local", renamedOU); !errors.Is(err, directory.ErrProtectedObject) {
 		t.Fatalf("expected ErrProtectedObject moving bindDN, got %v", err)
+	}
+
+	// Verify OpenLDAP jpegPhoto avatar set, GetUser/ListUsers presence, GetUserAvatar, and idempotent delete.
+	avatarImg := image.NewNRGBA(image.Rect(0, 0, 64, 64))
+	for y := range 64 {
+		for x := range 64 {
+			if x < 16 && y < 16 {
+				avatarImg.SetNRGBA(x, y, color.NRGBA{A: 0})
+			} else {
+				avatarImg.SetNRGBA(x, y, color.NRGBA{R: 99, G: 102, B: 241, A: 255})
+			}
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, avatarImg); err != nil {
+		t.Fatalf("encode live openldap png: %v", err)
+	}
+	processed, err := directory.ProcessAvatar(pngBuf.Bytes(), 290, 102400)
+	if err != nil {
+		t.Fatalf("ProcessAvatar failed: %v", err)
+	}
+	if err := drv.SetUserAvatar(ctx, u.DN, processed.Data); err != nil {
+		t.Fatalf("SetUserAvatar failed: %v", err)
+	}
+	uWithAv, err := drv.GetUser(ctx, u.DN)
+	if err != nil || !uWithAv.HasAvatar || uWithAv.AvatarETag != processed.ETag {
+		t.Fatalf("expected HasAvatar=true and matching ETag, got %+v (err=%v)", uWithAv, err)
+	}
+	listWithAv, err := drv.ListUsers(ctx, directory.UserQuery{BaseOU: renamedOU, Search: "oltestuser", All: true})
+	if err != nil || listWithAv.Total != 1 || !listWithAv.Items[0].HasAvatar {
+		t.Fatalf("expected ListUsers HasAvatar=true via jpegPhoto presence query, got %+v (err=%v)", listWithAv, err)
+	}
+	gotAv, gotCT, err := drv.GetUserAvatar(ctx, u.DN)
+	if err != nil || gotCT != "image/png" || !bytes.Equal(gotAv, processed.Data) {
+		t.Fatalf("GetUserAvatar mismatch: ct=%q len=%d wantLen=%d err=%v", gotCT, len(gotAv), len(processed.Data), err)
+	}
+	if err := drv.DeleteUserAvatar(ctx, u.DN); err != nil {
+		t.Fatalf("DeleteUserAvatar failed: %v", err)
+	}
+	if err := drv.DeleteUserAvatar(ctx, u.DN); err != nil {
+		t.Fatalf("second DeleteUserAvatar must be idempotent, got %v", err)
+	}
+	if _, _, err := drv.GetUserAvatar(ctx, u.DN); !errors.Is(err, directory.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after DeleteUserAvatar, got %v", err)
 	}
 
 	if err := drv.DeleteUser(ctx, u.DN); err != nil {

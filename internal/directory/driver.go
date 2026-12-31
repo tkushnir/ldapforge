@@ -21,6 +21,8 @@ var (
 	ErrPasswordPolicy     = errors.New("password rejected by directory policy")
 	ErrUnsupported        = errors.New("operation unsupported by current directory driver")
 	ErrNotEmpty           = errors.New("organizational unit is not empty")
+	ErrInvalidAvatar      = errors.New("invalid avatar image")
+	ErrAvatarTooLarge     = errors.New("avatar exceeds maximum allowed size")
 )
 
 type POSIXIDKind string
@@ -73,6 +75,7 @@ type Capabilities struct {
 	GroupKinds           []string `json:"group_kinds"`
 	SupportsOUTree       bool     `json:"supports_ou_tree"`
 	SupportsArchiveOU    bool     `json:"supports_archive_ou"`
+	SupportsAvatar       bool     `json:"supports_avatar"`
 }
 
 // AuthIdentity represents the identity resolved during direct LDAP login.
@@ -132,6 +135,8 @@ type User struct {
 	ObjectSID          string     `json:"object_sid,omitempty"`
 	Protected          bool       `json:"protected"`
 	System             bool       `json:"system"`
+	HasAvatar          bool       `json:"has_avatar"`
+	AvatarETag         string     `json:"avatar_etag,omitempty"`
 	Groups             []GroupRef `json:"groups,omitempty"`
 	POSIX              *POSIXUser `json:"posix,omitempty"`
 }
@@ -270,6 +275,9 @@ type DirectoryDriver interface {
 	DisableUser(ctx context.Context, dn, archiveOU string) error
 	DeleteUser(ctx context.Context, dn string) error
 	MoveObject(ctx context.Context, dn, targetOUDN string) (string, error)
+	GetUserAvatar(ctx context.Context, dn string) ([]byte, string, error)
+	SetUserAvatar(ctx context.Context, dn string, data []byte) error
+	DeleteUserAvatar(ctx context.Context, dn string) error
 
 	ListGroups(ctx context.Context, q GroupQuery) (*PageResult[Group], error)
 	GetGroup(ctx context.Context, dn string) (*Group, error)

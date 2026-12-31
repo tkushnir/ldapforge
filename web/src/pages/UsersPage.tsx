@@ -3,9 +3,10 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { Search, UserPlus, Shield, Lock } from 'lucide-react';
-import { api, fieldAllowed, hasCap, ObjectScope } from '../api/client';
+import { api, fieldAllowed, hasCap, ObjectScope, userAvatarUrl } from '../api/client';
 import { useAuth } from '../auth/AuthContext';
 import { Pagination } from '../components/Pagination';
+import { UserAvatar } from '../components/UserAvatar';
 
 function parseScope(raw: string | null): ObjectScope {
   if (raw === 'all' || raw === 'system' || raw === 'organization') {
@@ -156,9 +157,17 @@ export function UsersPage() {
                 q.data!.items.map((u) => (
                   <tr key={u.id} className="hover:bg-slate-50/80 transition-colors">
                     <td className="px-4 py-3">
-                      <Link to={`/users/${u.id}`} className="font-mono font-semibold text-indigo-600 hover:underline">
-                        {u.username}
-                      </Link>
+                      <div className="flex items-center gap-2.5">
+                        <UserAvatar
+                          name={u.display_name}
+                          username={u.username}
+                          src={u.has_avatar ? userAvatarUrl(u.id, u.avatar_etag) : null}
+                          size="sm"
+                        />
+                        <Link to={`/users/${u.id}`} className="font-mono font-semibold text-indigo-600 hover:underline">
+                          {u.username}
+                        </Link>
+                      </div>
                     </td>
                     <td className="px-4 py-3 text-slate-900">{u.display_name || '—'}</td>
                     <td className="px-4 py-3 text-slate-600">{u.mail || '—'}</td>

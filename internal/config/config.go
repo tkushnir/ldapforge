@@ -32,6 +32,7 @@ type Config struct {
 	Log        LogConfig        `yaml:"log"`
 	LDAP       LDAPConfig       `yaml:"ldap"`
 	POSIX      POSIXConfig      `yaml:"posix"`
+	Avatar     AvatarConfig     `yaml:"avatar"`
 	Guardrails GuardrailsConfig `yaml:"guardrails"`
 	Auth       AuthConfig       `yaml:"auth"`
 	RolesFile  string           `yaml:"roles_file"`
@@ -105,6 +106,12 @@ type GuardrailsConfig struct {
 	ProtectedObjects  []string `yaml:"protected_objects"`
 	ArchiveOU         string   `yaml:"archive_ou"`
 	PasswordMinLength int      `yaml:"password_min_length"`
+}
+
+// AvatarConfig controls user avatar target/maximum dimensions and stored byte size limit.
+type AvatarConfig struct {
+	MaxSizePx int `yaml:"max_size_px"`
+	MaxBytes  int `yaml:"max_bytes"`
 }
 
 type AuthConfig struct {
@@ -254,6 +261,10 @@ func defaults() *Config {
 			DefaultShell:    "/bin/bash",
 			HomeDirTemplate: "/home/{{.Username}}",
 		},
+		Avatar: AvatarConfig{
+			MaxSizePx: 290,
+			MaxBytes:  102400, // 100 KiB — Samba AD / Active Directory thumbnailPhoto limit
+		},
 		Guardrails: GuardrailsConfig{
 			PasswordMinLength: 14,
 		},
@@ -357,6 +368,21 @@ func applyEnvOverrides(cfg *Config) error {
 	setStr(&cfg.POSIX.DefaultShell, "POSIX_DEFAULT_SHELL")
 	setStr(&cfg.POSIX.HomeDirTemplate, "POSIX_HOME_DIR_TEMPLATE")
 	setStr(&cfg.POSIX.NISDomain, "POSIX_NIS_DOMAIN")
+
+	if v, ok := os.LookupEnv("AVATAR_MAX_SIZE_PX"); ok && v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid AVATAR_MAX_SIZE_PX: %w", err)
+		}
+		cfg.Avatar.MaxSizePx = n
+	}
+	if v, ok := os.LookupEnv("AVATAR_MAX_BYTES"); ok && v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid AVATAR_MAX_BYTES: %w", err)
+		}
+		cfg.Avatar.MaxBytes = n
+	}
 
 	setCSV(&cfg.Guardrails.ProtectedObjects, "PROTECTED_OBJECTS")
 	setStr(&cfg.Guardrails.ArchiveOU, "ARCHIVE_OU")
@@ -504,6 +530,14 @@ func (c *Config) Validate() error {
 		if c.POSIX.GIDMin <= 0 || c.POSIX.GIDMin >= c.POSIX.GIDMax {
 			errs = append(errs, fmt.Sprintf("posix gid range invalid: min=%d max=%d", c.POSIX.GIDMin, c.POSIX.GIDMax))
 		}
+	}
+
+	// Avatar
+	if c.Avatar.MaxSizePx < 32 || c.Avatar.MaxSizePx > 1024 {
+		errs = append(errs, fmt.Sprintf("avatar.max_size_px must be between 32 and 1024, got %d", c.Avatar.MaxSizePx))
+	}
+	if c.Avatar.MaxBytes < 8192 || c.Avatar.MaxBytes > 2*1024*1024 {
+		errs = append(errs, fmt.Sprintf("avatar.max_bytes must be between 8192 and 2097152, got %d", c.Avatar.MaxBytes))
 	}
 
 	// Auth
