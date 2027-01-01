@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-01
+
+### Added
+- **Organization-Scoped Group Pickers & System Group Toggle:**
+  - Updated **Create User** (`CreateUserPage`) and **User Detail** (`UserDetailPage`) group pickers to query `scope=organization` by default, hiding built-in / system groups (`CN=Builtin`, system groups in `CN=Users`, etc.).
+  - Added a **Show built-in / system groups** (`Показать системные группы`) checkbox for `ui_mode: tree` roles with group-membership management rights (switching between `scope=organization` and `scope=all`); `ui_mode: operator` roles remain locked to `scope=organization`.
+  - When system groups are shown, organization groups appear first and built-in/system groups are sorted to the end with a **Built-in** (`Встроенная`) badge or suffix; unchecking the toggle automatically clears any selected system group so hidden selections cannot be submitted.
+  - Added per-group `can_manage_members` evaluation on `GET /api/v1/users/:id` (`directory.GroupRef`) so the remove (`×`) button on current group pills in `UserDetailPage` is shown only for groups permitted by the actor's RBAC policy.
+- **RBAC Group OU Scope & Container Suffix Rules:**
+  - Scoped wildcard `allowed_groups: ["*"]` checks in `CanManageGroupMembership` against `scope.allowed_ous` (automatically excluding `CN=Builtin` and `CN=Users` for OU-scoped roles in both UI and API), while keeping explicit `allowed_groups` entries independent of `allowed_ous`.
+  - Added OU / container DN suffix matching (e.g. `OU=Groups,OU=Org,DC=example,DC=com`, `CN=Builtin,DC=example,DC=com`) in both `allowed_groups` and `denied_groups`, and enforced strict DN matching for full DNs so a full DN pattern never falls back to matching a same-CN group in another OU.
+  - Documented RBAC group scope rules and picker filtering in `docs/CONFIGURATION.md`.
+
+### Changed
+- **Multiline DN Rendering & Role Builder DN Editing:**
+  - Rendered multi-DN lists (`allowed_ous` and `base_dn` on `DashboardPage`; `match_groups`, `allowed_ous`, `allowed_groups`, and `denied_groups` in the `RolesPage` Active Role Matrix) one entry per line with `<DnText />` instead of comma-joining them on a single line.
+  - Converted `match_groups`, `allowed_ous`, `allowed_groups`, and `denied_groups` in the `RolesPage` Visual YAML Builder from comma-split inputs to newline-delimited `<textarea>` fields, preventing commas inside DNs from being split during edits.
+
 ## [0.7.0] - 2027-01-01
 
 ### Added
