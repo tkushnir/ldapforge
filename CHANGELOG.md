@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2027-01-01
+
+### Added
+- **Configurable Automatic User `CN` Generation (`ldap.default_cn`):**
+  - Added `ldap.default_cn` (`LDAP_DEFAULT_CN`, Helm `config.ldap.defaultCN`) accepting `"display_name"` (default, preserving previous behavior) or `"username"` (`sAMAccountName` in Samba AD / `uid` in OpenLDAP), exposed via `GET /api/v1/me` as `directory.default_cn`.
+  - Added shared `directory.ResolveDefaultCN` helper applied in both **Samba AD** and **OpenLDAP** `CreateUser` flows: explicit `CN` / `Name` values still override the default, while leaving `CN` empty derives it from `username` or `displayName` according to `ldap.default_cn` (preserving `displayName` independently).
+  - Updated the Create User form (`CreateUserPage`) with live mode-aware `Full Name (CN)` placeholders (`Auto from username` / `Auto: <value>`, EN & RU) reflecting the configured strategy while keeping manual override effortless.
+  - Updated Helm chart (`values.yaml`, `templates/configmap.yaml`), `deploy/docker/docker-compose.example.yml`, `docs/CONFIGURATION.md`, and unit, UI, and live Samba AD integration tests.
+
 ## [0.5.0] - 2026-12-31
 
 ### Added
@@ -100,7 +109,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - English (`EN`) and Russian (`RU`) i18n dictionaries.
 - Multi-stage cross-compiling `Dockerfile` (`gcr.io/distroless/static-debian12:nonroot`, `linux/amd64` + `linux/arm64`), Kubernetes Helm chart (`deploy/helm/ldapforge`), standalone Docker Compose example, deterministic dev/integration test bench (`deploy/dev/`), and Woodpecker CI pipeline (`.woodpecker/build.yaml`).
 
-[Unreleased]: https://github.com/tkushnir/ldapforge/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/tkushnir/ldapforge/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/tkushnir/ldapforge/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/tkushnir/ldapforge/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/tkushnir/ldapforge/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/tkushnir/ldapforge/compare/v0.3.0...v0.4.0
