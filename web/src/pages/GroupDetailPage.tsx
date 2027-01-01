@@ -47,8 +47,8 @@ export function GroupDetailPage() {
     return <div className="rounded-xl border border-rose-200 bg-rose-50 p-6 text-rose-800">Group not found</div>;
   }
 
-  const canUpdate = hasCap(me.policy, 'groups', 'update');
-  const canDelete = hasCap(me.policy, 'groups', 'delete') && !g.protected;
+  const canUpdate = g.can_update ?? (hasCap(me.policy, 'groups', 'update') && !g.protected);
+  const canDelete = g.can_delete ?? (hasCap(me.policy, 'groups', 'delete') && !g.protected);
   const canManage = Boolean(g.can_manage_members);
 
   const run = async (fn: () => Promise<void>, okMsg: string) => {
@@ -147,7 +147,7 @@ export function GroupDetailPage() {
               disabled={!canUpdate}
               value={description}
               onChange={(e) => setDescription(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-50"
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-50 disabled:text-slate-500"
             />
           </div>
           {(me.capabilities.posix_enabled || g.kind === 'posixGroup') && (
@@ -158,7 +158,7 @@ export function GroupDetailPage() {
                 disabled={!canUpdate}
                 value={gidNumber}
                 onChange={(e) => setGidNumber(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm disabled:bg-slate-50"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm disabled:bg-slate-50 disabled:text-slate-500"
               />
             </div>
           )}

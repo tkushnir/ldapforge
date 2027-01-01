@@ -375,6 +375,8 @@ export function UserDetailPage() {
   const availableGroups = (assignableGroupsQ.data?.items ?? [])
     .filter((g) => (groupScope === 'all' || !g.system) && !memberGroupDNs.has(g.dn.toLowerCase()))
     .sort((a, b) => Number(Boolean(a.system)) - Number(Boolean(b.system)));
+  const hasAssignableSystemGroups = Boolean(assignableGroupsQ.data?.has_assignable_system_groups);
+  const showSystemGroupsToggle = canToggleSystemGroups && (showSystemGroups || hasAssignableSystemGroups);
 
   const handleToggleSystemGroups = (checked: boolean) => {
     setShowSystemGroups(checked);
@@ -845,7 +847,7 @@ export function UserDetailPage() {
           <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">{t('users.groups')}</h2>
-              {canToggleSystemGroups && (
+              {showSystemGroupsToggle && (
                 <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-600 cursor-pointer">
                   <input
                     type="checkbox"

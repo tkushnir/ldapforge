@@ -1186,7 +1186,7 @@ func TestAPIGroupScopeAssignableAndUserGroupCanManage(t *testing.T) {
 			UIMode:      config.UIModeTree,
 			Capabilities: config.ResourceCapabilities{
 				Users:  []string{config.ActionRead, config.ActionManageGroups},
-				Groups: []string{config.ActionRead, config.ActionManageMembers},
+				Groups: []string{config.ActionRead, config.ActionUpdate, config.ActionDelete, config.ActionManageMembers},
 			},
 			Scope: config.RoleScope{
 				AllowedOUs:    []string{"*"},
@@ -1203,7 +1203,7 @@ func TestAPIGroupScopeAssignableAndUserGroupCanManage(t *testing.T) {
 			UIMode:      config.UIModeTree,
 			Capabilities: config.ResourceCapabilities{
 				Users:  []string{config.ActionRead, config.ActionManageGroups},
-				Groups: []string{config.ActionRead, config.ActionManageMembers},
+				Groups: []string{config.ActionRead, config.ActionUpdate, config.ActionDelete, config.ActionManageMembers},
 			},
 			Scope: config.RoleScope{
 				AllowedOUs:    []string{"OU=Org,DC=lab,DC=local"},
@@ -1219,6 +1219,7 @@ func TestAPIGroupScopeAssignableAndUserGroupCanManage(t *testing.T) {
 	devsDN := "CN=Devs,OU=Groups,OU=Org,DC=lab,DC=local"
 	secretDN := "CN=Secret,OU=Restricted,OU=Org,DC=lab,DC=local"
 	builtinDN := "CN=Backup Operators,CN=Builtin,DC=lab,DC=local"
+	externalDN := "CN=External,OU=Other,DC=lab,DC=local"
 	aliceDN := "CN=Alice,OU=Users,OU=Org,DC=lab,DC=local"
 
 	drv := &mockDriver{
@@ -1238,9 +1239,10 @@ func TestAPIGroupScopeAssignableAndUserGroupCanManage(t *testing.T) {
 			},
 		},
 		groups: map[string]directory.Group{
-			devsDN:    {DN: devsDN, ID: directory.EncodeDN(devsDN), Name: "Devs", Kind: "ad_group", System: false},
-			secretDN:  {DN: secretDN, ID: directory.EncodeDN(secretDN), Name: "Secret", Kind: "ad_group", System: false},
-			builtinDN: {DN: builtinDN, ID: directory.EncodeDN(builtinDN), Name: "Backup Operators", Kind: "ad_group", System: true},
+			devsDN:     {DN: devsDN, ID: directory.EncodeDN(devsDN), Name: "Devs", Kind: "ad_group", System: false, Protected: false},
+			secretDN:   {DN: secretDN, ID: directory.EncodeDN(secretDN), Name: "Secret", Kind: "ad_group", System: false, Protected: false},
+			builtinDN:  {DN: builtinDN, ID: directory.EncodeDN(builtinDN), Name: "Backup Operators", Kind: "ad_group", System: true, Protected: true},
+			externalDN: {DN: externalDN, ID: directory.EncodeDN(externalDN), Name: "External", Kind: "ad_group", System: false, Protected: false},
 		},
 	}
 
@@ -1275,17 +1277,20 @@ func TestAPIGroupScopeAssignableAndUserGroupCanManage(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// Admin with scope=organization sees only non-system assignable groups.
+	// Admin with scope=organization sees only non-system assignable groups, and has_assignable_system_groups is true.
 	adminCookies, adminCSRF := loginAs(t, ts.URL, "admin")
 	r := doReq(t, http.MethodGet, ts.URL+"/api/v1/groups?assignable=true&scope=organization&page_size=200", adminCookies, adminCSRF, nil)
 	if r.StatusCode != http.StatusOK {
 		t.Fatalf("admin list org groups failed: %d", r.StatusCode)
 	}
-	var orgPage directory.PageResult[groupView]
+	var orgPage groupListResponse
 	_ = json.NewDecoder(r.Body).Decode(&orgPage)
 	r.Body.Close()
-	if orgPage.Total != 2 {
-		t.Fatalf("expected 2 organization assignable groups for admin, got %d (%+v)", orgPage.Total, orgPage.Items)
+	if orgPage.Total != 3 {
+		t.Fatalf("expected 3 organization assignable groups for admin, got %d (%+v)", orgPage.Total, orgPage.Items)
+	}
+	if orgPage.HasAssignableSystemGroups == nil || !*orgPage.HasAssignableSystemGroups {
+		t.Fatalf("expected has_assignable_system_groups=true for admin, got %v", orgPage.HasAssignableSystemGroups)
 	}
 	for _, g := range orgPage.Items {
 		if g.System {
@@ -1293,29 +1298,89 @@ func TestAPIGroupScopeAssignableAndUserGroupCanManage(t *testing.T) {
 		}
 	}
 
-	// Admin with scope=all sees all 3 assignable groups including Backup Operators.
+	// Non-assignable list omits has_assignable_system_groups.
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/groups?scope=organization&page_size=200", adminCookies, adminCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("admin list non-assignable groups failed: %d", r.StatusCode)
+	}
+	var plainPage groupListResponse
+	_ = json.NewDecoder(r.Body).Decode(&plainPage)
+	r.Body.Close()
+	if plainPage.HasAssignableSystemGroups != nil {
+		t.Fatalf("expected has_assignable_system_groups omitted when assignable!=true, got %v", *plainPage.HasAssignableSystemGroups)
+	}
+
+	// Admin with scope=all sees all 4 assignable groups including Backup Operators.
 	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/groups?assignable=true&scope=all&page_size=200", adminCookies, adminCSRF, nil)
 	if r.StatusCode != http.StatusOK {
 		t.Fatalf("admin list all groups failed: %d", r.StatusCode)
 	}
-	var allPage directory.PageResult[groupView]
+	var allPage groupListResponse
 	_ = json.NewDecoder(r.Body).Decode(&allPage)
 	r.Body.Close()
-	if allPage.Total != 3 {
-		t.Fatalf("expected 3 total assignable groups for admin, got %d", allPage.Total)
+	if allPage.Total != 4 {
+		t.Fatalf("expected 4 total assignable groups for admin, got %d", allPage.Total)
+	}
+	if allPage.HasAssignableSystemGroups == nil || !*allPage.HasAssignableSystemGroups {
+		t.Fatalf("expected has_assignable_system_groups=true for admin on scope=all, got %v", allPage.HasAssignableSystemGroups)
 	}
 
-	// Scoped helpdesk even with scope=all only sees Devs (Secret denied by OU suffix, Backup Operators outside allowed_ous).
+	// Scoped helpdesk with scope=organization gets has_assignable_system_groups=false (no assignable system groups).
 	hdCookies, hdCSRF := loginAs(t, ts.URL, "hrop")
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/groups?assignable=true&scope=organization&page_size=200", hdCookies, hdCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("helpdesk list org groups failed: %d", r.StatusCode)
+	}
+	var hdOrgPage groupListResponse
+	_ = json.NewDecoder(r.Body).Decode(&hdOrgPage)
+	r.Body.Close()
+	if hdOrgPage.Total != 1 || hdOrgPage.Items[0].DN != devsDN {
+		t.Fatalf("expected only Devs assignable for scoped helpdesk, got %+v", hdOrgPage.Items)
+	}
+	if hdOrgPage.HasAssignableSystemGroups == nil || *hdOrgPage.HasAssignableSystemGroups {
+		t.Fatalf("expected has_assignable_system_groups=false for scoped helpdesk, got %v", hdOrgPage.HasAssignableSystemGroups)
+	}
+
+	// Scoped helpdesk even with scope=all only sees Devs (Secret denied by OU suffix, Backup Operators & External outside allowed_ous).
 	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/groups?assignable=true&scope=all&page_size=200", hdCookies, hdCSRF, nil)
 	if r.StatusCode != http.StatusOK {
 		t.Fatalf("helpdesk list all groups failed: %d", r.StatusCode)
 	}
-	var hdPage directory.PageResult[groupView]
+	var hdPage groupListResponse
 	_ = json.NewDecoder(r.Body).Decode(&hdPage)
 	r.Body.Close()
 	if hdPage.Total != 1 || hdPage.Items[0].DN != devsDN {
 		t.Fatalf("expected only Devs assignable for scoped helpdesk, got %+v", hdPage.Items)
+	}
+
+	// GET /api/v1/groups/:id returns can_update and can_delete respecting both allowed_ous and protected flag.
+	getGroupView := func(cookies []*http.Cookie, csrf, dn string) groupView {
+		t.Helper()
+		resp := doReq(t, http.MethodGet, ts.URL+"/api/v1/groups/"+directory.EncodeDN(dn), cookies, csrf, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET group %s failed: %d", dn, resp.StatusCode)
+		}
+		var gv groupView
+		_ = json.NewDecoder(resp.Body).Decode(&gv)
+		resp.Body.Close()
+		return gv
+	}
+
+	adminDevs := getGroupView(adminCookies, adminCSRF, devsDN)
+	if !adminDevs.CanUpdate || !adminDevs.CanDelete || !adminDevs.CanManageMembers {
+		t.Fatalf("expected admin full permissions on non-protected org group, got %+v", adminDevs)
+	}
+	adminBuiltin := getGroupView(adminCookies, adminCSRF, builtinDN)
+	if adminBuiltin.CanUpdate || adminBuiltin.CanDelete || !adminBuiltin.CanManageMembers {
+		t.Fatalf("expected protected built-in group to have can_update=false, can_delete=false, can_manage_members=true; got %+v", adminBuiltin)
+	}
+	hdDevs := getGroupView(hdCookies, hdCSRF, devsDN)
+	if !hdDevs.CanUpdate || !hdDevs.CanDelete {
+		t.Fatalf("expected scoped helpdesk to update/delete non-protected group inside allowed_ous, got %+v", hdDevs)
+	}
+	hdExternal := getGroupView(hdCookies, hdCSRF, externalDN)
+	if hdExternal.CanUpdate || hdExternal.CanDelete {
+		t.Fatalf("expected scoped helpdesk can_update=false, can_delete=false outside allowed_ous, got %+v", hdExternal)
 	}
 
 	// GET /api/v1/users/:id populates per-group can_manage_members according to actor RBAC.

@@ -246,6 +246,9 @@ func (m *mockDriver) DeleteUserAvatar(_ context.Context, dn string) error {
 func (m *mockDriver) ListGroups(_ context.Context, q directory.GroupQuery) (*directory.PageResult[directory.Group], error) {
 	out := make([]directory.Group, 0, len(m.groups))
 	for _, g := range m.groups {
+		if !directory.MatchesObjectScope(q.Scope, g.System) {
+			continue
+		}
 		out = append(out, g)
 	}
 	sort.Slice(out, func(i, j int) bool {

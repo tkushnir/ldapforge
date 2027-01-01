@@ -216,6 +216,8 @@ export interface Group {
   member_count: number;
   members?: MemberRef[];
   can_manage_members?: boolean;
+  can_update?: boolean;
+  can_delete?: boolean;
 }
 
 export type ObjectScope = 'organization' | 'all' | 'system';
@@ -237,6 +239,10 @@ export interface PageResult<T> {
   page: number;
   page_size: number;
   total_pages: number;
+}
+
+export interface GroupPageResult extends PageResult<Group> {
+  has_assignable_system_groups?: boolean;
 }
 
 export interface RoleDefinition {
@@ -402,7 +408,7 @@ export const api = {
     if (params.assignable) sp.set('assignable', 'true');
     if (params.page) sp.set('page', String(params.page));
     if (params.page_size) sp.set('page_size', String(params.page_size));
-    return apiFetch<PageResult<Group>>(`/api/v1/groups?${sp.toString()}`);
+    return apiFetch<GroupPageResult>(`/api/v1/groups?${sp.toString()}`);
   },
   getGroup: (id: string) => apiFetch<Group>(`/api/v1/groups/${encodeURIComponent(id)}`),
   createGroup: (payload: Record<string, unknown>) =>

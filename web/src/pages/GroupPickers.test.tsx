@@ -7,6 +7,7 @@ import i18n from '../i18n';
 import { api, Group, MeResponse, User } from '../api/client';
 import { AuthProvider } from '../auth/AuthContext';
 import { CreateUserPage } from './CreateUserPage';
+import { GroupDetailPage } from './GroupDetailPage';
 import { UserDetailPage } from './UserDetailPage';
 
 const orgGroup: Group = {
@@ -50,7 +51,7 @@ function makeMe(uiMode: 'tree' | 'operator'): MeResponse {
       ui_mode: uiMode,
       capabilities: {
         users: ['read', 'create', 'update', 'manage_groups'],
-        groups: ['read', 'manage_members'],
+        groups: ['read', 'update', 'delete', 'manage_members'],
         ous: uiMode === 'tree' ? ['read'] : [],
         rbac: [],
       },
@@ -69,8 +70,8 @@ function makeMe(uiMode: 'tree' | 'operator'): MeResponse {
       supports_lockout: true,
       supports_account_expires: true,
       supports_must_change_password: true,
-      supports_posix: false,
-      posix_enabled: false,
+      supports_posix: true,
+      posix_enabled: true,
       posix_auto_allocate: false,
       group_kinds: ['ad_group'],
       supports_ou_tree: true,
@@ -134,7 +135,7 @@ const sampleUser: User = {
   ],
 };
 
-function renderPage(uiMode: 'tree' | 'operator', route: '/users/new' | '/users/u-jdoe') {
+function renderPage(uiMode: 'tree' | 'operator', route: '/users/new' | '/users/u-jdoe' | '/groups/g-1') {
   const me = makeMe(uiMode);
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   qc.setQueryData(['me'], me);
@@ -159,6 +160,14 @@ function renderPage(uiMode: 'tree' | 'operator', route: '/users/new' | '/users/u
               </AuthProvider>
             }
           />
+          <Route
+            path="/groups/:id"
+            element={
+              <AuthProvider>
+                <GroupDetailPage />
+              </AuthProvider>
+            }
+          />
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>,
@@ -179,9 +188,9 @@ describe('Group pickers scope filtering and system-group toggle', () => {
     const listGroupsSpy = vi.spyOn(api, 'listGroups').mockImplementation(async (params) => {
       if (params.scope === 'all') {
         // Deliberately return system group first to verify UI sorts org groups before system groups.
-        return { items: [sysGroup, orgGroup], total: 2, page: 1, page_size: 200, total_pages: 1 };
+        return { items: [sysGroup, orgGroup], total: 2, page: 1, page_size: 200, total_pages: 1, has_assignable_system_groups: true };
       }
-      return { items: [orgGroup], total: 1, page: 1, page_size: 200, total_pages: 1 };
+      return { items: [orgGroup], total: 1, page: 1, page_size: 200, total_pages: 1, has_assignable_system_groups: true };
     });
     const createSpy = vi.spyOn(api, 'createUser').mockResolvedValue(sampleUser);
 
@@ -228,13 +237,13 @@ describe('Group pickers scope filtering and system-group toggle', () => {
     });
   });
 
-  it('CreateUserPage keeps the system-group toggle accessible in tree mode even when organization has 0 groups', async () => {
+  it('CreateUserPage keeps the system-group toggle accessible in tree mode when organization has 0 groups but assignable system groups exist', async () => {
     const user = userEvent.setup();
     vi.spyOn(api, 'listGroups').mockImplementation(async (params) => {
       if (params.scope === 'all') {
-        return { items: [sysGroup], total: 1, page: 1, page_size: 200, total_pages: 1 };
+        return { items: [sysGroup], total: 1, page: 1, page_size: 200, total_pages: 1, has_assignable_system_groups: true };
       }
-      return { items: [], total: 0, page: 1, page_size: 200, total_pages: 1 };
+      return { items: [], total: 0, page: 1, page_size: 200, total_pages: 1, has_assignable_system_groups: true };
     });
 
     renderPage('tree', '/users/new');
@@ -242,6 +251,28 @@ describe('Group pickers scope filtering and system-group toggle', () => {
     const toggle = await screen.findByLabelText('Show built-in / system groups');
     await user.click(toggle);
     expect(await screen.findByText('Backup Operators')).toBeInTheDocument();
+  });
+
+  it('hides the system-group toggle in tree mode on CreateUserPage and UserDetailPage when has_assignable_system_groups is false', async () => {
+    vi.spyOn(api, 'listGroups').mockResolvedValue({
+      items: [orgGroup],
+      total: 1,
+      page: 1,
+      page_size: 200,
+      total_pages: 1,
+      has_assignable_system_groups: false,
+    });
+    vi.spyOn(api, 'getUser').mockResolvedValue(sampleUser);
+
+    const { unmount } = renderPage('tree', '/users/new');
+    expect(await screen.findByText('Developers')).toBeInTheDocument();
+    expect(screen.queryByLabelText('Show built-in / system groups')).not.toBeInTheDocument();
+    unmount();
+
+    renderPage('tree', '/users/u-jdoe');
+    expect(await screen.findByText('John Doe')).toBeInTheDocument();
+    expect(await screen.findByRole('combobox')).toBeInTheDocument();
+    expect(screen.queryByLabelText('Show built-in / system groups')).not.toBeInTheDocument();
   });
 
   it('CreateUserPage in operator mode hides the system-group toggle and only queries organization scope', async () => {
@@ -265,9 +296,9 @@ describe('Group pickers scope filtering and system-group toggle', () => {
     vi.spyOn(api, 'getUser').mockResolvedValue(sampleUser);
     const listGroupsSpy = vi.spyOn(api, 'listGroups').mockImplementation(async (params) => {
       if (params.scope === 'all') {
-        return { items: [sysGroup, orgGroup], total: 2, page: 1, page_size: 200, total_pages: 1 };
+        return { items: [sysGroup, orgGroup], total: 2, page: 1, page_size: 200, total_pages: 1, has_assignable_system_groups: true };
       }
-      return { items: [orgGroup], total: 1, page: 1, page_size: 200, total_pages: 1 };
+      return { items: [orgGroup], total: 1, page: 1, page_size: 200, total_pages: 1, has_assignable_system_groups: true };
     });
 
     renderPage('tree', '/users/u-jdoe');
@@ -324,5 +355,47 @@ describe('Group pickers scope filtering and system-group toggle', () => {
     expect(await screen.findByText('John Doe')).toBeInTheDocument();
     expect(screen.queryByLabelText('Show built-in / system groups')).not.toBeInTheDocument();
     expect(listGroupsSpy).toHaveBeenCalledWith({ assignable: true, scope: 'organization', page_size: 200 });
+  });
+
+  it('GroupDetailPage renders read-only metadata when can_update is false and editable controls when can_update is true', async () => {
+    vi.spyOn(api, 'listUsers').mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20, total_pages: 1 });
+    const getGroupSpy = vi
+      .spyOn(api, 'getGroup')
+      .mockResolvedValueOnce({
+        ...sysGroup,
+        id: 'g-1',
+        gid_number: 10001,
+        members: [],
+        can_update: false,
+        can_delete: false,
+        can_manage_members: false,
+      })
+      .mockResolvedValueOnce({
+        ...orgGroup,
+        id: 'g-1',
+        gid_number: 20001,
+        members: [],
+        can_update: true,
+        can_delete: true,
+        can_manage_members: true,
+      });
+
+    const { unmount } = renderPage('tree', '/groups/g-1');
+    expect(await screen.findByText('Backup Operators')).toBeInTheDocument();
+    const descInputRo = screen.getByDisplayValue('Built-in backup role') as HTMLInputElement;
+    const gidInputRo = screen.getByDisplayValue('10001') as HTMLInputElement;
+    expect(descInputRo).toBeDisabled();
+    expect(gidInputRo).toBeDisabled();
+    expect(screen.queryByRole('button', { name: 'Save changes' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Delete Group' })).not.toBeInTheDocument();
+    unmount();
+
+    renderPage('tree', '/groups/g-1');
+    expect(await screen.findByText('Developers')).toBeInTheDocument();
+    expect(getGroupSpy).toHaveBeenCalledTimes(2);
+    expect(screen.getByDisplayValue('Engineering team')).toBeEnabled();
+    expect(screen.getByDisplayValue('20001')).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Delete Group' })).toBeInTheDocument();
   });
 });

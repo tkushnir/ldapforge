@@ -186,6 +186,8 @@ export function CreateUserPage() {
     const items = (assignableGroupsQ.data?.items ?? []).filter((g) => groupScope === 'all' || !g.system);
     return [...items].sort((a, b) => Number(Boolean(a.system)) - Number(Boolean(b.system)));
   }, [assignableGroupsQ.data?.items, groupScope]);
+  const hasAssignableSystemGroups = Boolean(assignableGroupsQ.data?.has_assignable_system_groups);
+  const showSystemGroupsToggle = canToggleSystemGroups && (showSystemGroups || hasAssignableSystemGroups);
 
   useEffect(() => {
     if (groupScope === 'organization' && assignableGroupsQ.data && !assignableGroupsQ.isPlaceholderData) {
@@ -1137,11 +1139,11 @@ export function CreateUserPage() {
         </section>
 
         {/* Initial Groups */}
-        {(!isSimplified || ucCfg?.sections.groups) && (sortedAssignableGroups.length > 0 || canToggleSystemGroups) && (
+        {(!isSimplified || ucCfg?.sections.groups) && (sortedAssignableGroups.length > 0 || showSystemGroupsToggle) && (
           <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">{t('users.groups')}</h2>
-              {canToggleSystemGroups && (
+              {showSystemGroupsToggle && (
                 <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-600 cursor-pointer">
                   <input
                     type="checkbox"

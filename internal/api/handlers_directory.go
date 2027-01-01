@@ -16,6 +16,13 @@ import (
 type groupView struct {
 	directory.Group
 	CanManageMembers bool `json:"can_manage_members"`
+	CanUpdate        bool `json:"can_update"`
+	CanDelete        bool `json:"can_delete"`
+}
+
+type groupListResponse struct {
+	directory.PageResult[groupView]
+	HasAssignableSystemGroups *bool `json:"has_assignable_system_groups,omitempty"`
 }
 
 func (s *Server) handleListGroups(w http.ResponseWriter, r *http.Request) {
@@ -29,13 +36,18 @@ func (s *Server) handleListGroups(w http.ResponseWriter, r *http.Request) {
 	page, _ := strconv.Atoi(q.Get("page"))
 	pageSize, _ := strconv.Atoi(q.Get("page_size"))
 	scopeFilter := directory.NormalizeObjectScope(q.Get("scope"))
+	onlyAssignable := q.Get("assignable") == "true"
+	driverScope := scopeFilter
+	if onlyAssignable {
+		driverScope = ""
+	}
 
 	start := time.Now()
 	res, err := s.driver.ListGroups(r.Context(), directory.GroupQuery{
 		Search: q.Get("search"),
 		BaseOU: strings.TrimSpace(q.Get("ou")),
 		Kind:   strings.TrimSpace(q.Get("kind")),
-		Scope:  scopeFilter,
+		Scope:  driverScope,
 		All:    true,
 	})
 	s.metrics.ObserveLDAP(s.driver.Name(), "list_groups", err, time.Since(start))
@@ -44,22 +56,33 @@ func (s *Server) handleListGroups(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	onlyAssignable := q.Get("assignable") == "true"
+	hasAssignableSystemGroups := false
 	views := make([]groupView, 0, len(res.Items))
 	for _, g := range res.Items {
+		canManage := actor.Policy.CanManageGroupMembership("", g.DN, g.Name)
+		if onlyAssignable && g.System && canManage {
+			hasAssignableSystemGroups = true
+		}
 		if !directory.MatchesObjectScope(scopeFilter, g.System) {
 			continue
 		}
-		canManage := actor.Policy.CanManageGroupMembership("", g.DN, g.Name)
 		if onlyAssignable && !canManage {
 			continue
 		}
 		views = append(views, groupView{
 			Group:            g,
 			CanManageMembers: canManage,
+			CanUpdate:        actor.Policy.CanGroup(config.ActionUpdate, g.DN) && !g.Protected,
+			CanDelete:        actor.Policy.CanGroup(config.ActionDelete, g.DN) && !g.Protected,
 		})
 	}
-	writeJSON(w, http.StatusOK, directory.Paginate(views, page, pageSize))
+	resp := groupListResponse{
+		PageResult: *directory.Paginate(views, page, pageSize),
+	}
+	if onlyAssignable {
+		resp.HasAssignableSystemGroups = new(hasAssignableSystemGroups)
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleGetGroup(w http.ResponseWriter, r *http.Request) {
@@ -83,6 +106,8 @@ func (s *Server) handleGetGroup(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, groupView{
 		Group:            *g,
 		CanManageMembers: actor.Policy.CanManageGroupMembership("", g.DN, g.Name),
+		CanUpdate:        actor.Policy.CanGroup(config.ActionUpdate, g.DN) && !g.Protected,
+		CanDelete:        actor.Policy.CanGroup(config.ActionDelete, g.DN) && !g.Protected,
 	})
 }
 
