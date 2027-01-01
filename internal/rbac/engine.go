@@ -192,6 +192,8 @@ func (p *EffectivePolicy) CanRBAC(action string) bool {
 // CanManageGroupMembership checks whether at least one matched role permits adding/removing
 // a user (in userDN) to/from groupDN (with groupName CN).
 // Evaluating per role ensures an operator role's denied_groups never blocks an admin role.
+// Wildcard allowed_groups ("*") are additionally scoped to the role's allowed_ous when groupDN is provided,
+// while explicit group names, DNs, or OU suffixes in allowed_groups work independently of allowed_ous.
 func (p *EffectivePolicy) CanManageGroupMembership(userDN, groupDN, groupName string) bool {
 	if p == nil {
 		return false
@@ -205,7 +207,7 @@ func (p *EffectivePolicy) CanManageGroupMembership(userDN, groupDN, groupName st
 		if userDN != "" && !ouAllowed(r.Scope.AllowedOUs, userDN) {
 			continue
 		}
-		if groupPermitted(r.Scope.AllowedGroups, r.Scope.DeniedGroups, groupDN, groupName) {
+		if groupPermitted(r.Scope.AllowedGroups, r.Scope.DeniedGroups, r.Scope.AllowedOUs, groupDN, groupName) {
 			return true
 		}
 	}

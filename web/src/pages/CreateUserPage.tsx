@@ -3,7 +3,7 @@ import { useNavigate, Link } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { ArrowLeft, KeyRound, Sparkles, CheckCircle2, AlertCircle, Camera, Trash2, RotateCcw } from 'lucide-react';
-import { api, APIError, fieldAllowed, hasCap, OUNode, UIUserCreateFieldConfig } from '../api/client';
+import { api, APIError, fieldAllowed, hasCap, ObjectScope, OUNode, UIUserCreateFieldConfig } from '../api/client';
 import { useAuth } from '../auth/AuthContext';
 import { PasswordGeneratorModal } from '../components/PasswordGeneratorModal';
 import { UserAvatar } from '../components/UserAvatar';
@@ -118,6 +118,7 @@ export function CreateUserPage() {
   const [neverExpires, setNeverExpires] = useState(ucCfg?.defaults.password_never_expires ?? false);
   const [enabled, setEnabled] = useState(ucCfg?.defaults.enabled ?? true);
   const [selectedGroups, setSelectedGroups] = useState<string[]>([]);
+  const [showSystemGroups, setShowSystemGroups] = useState(false);
 
   // POSIX state
   const configuredDefaultShell =
@@ -165,15 +166,36 @@ export function CreateUserPage() {
     [ucCfg?.autofill, simplifiedValues, usernameManuallyEdited],
   );
 
+  const canManageGroups =
+    hasCap(me?.policy, 'users', 'manage_groups') || hasCap(me?.policy, 'groups', 'manage_members');
+  const canToggleSystemGroups = !isOperator && canManageGroups;
+  const groupScope: ObjectScope = canToggleSystemGroups && showSystemGroups ? 'all' : 'organization';
+
   const ouTreeQ = useQuery({
     queryKey: ['ouTree'],
     queryFn: api.ouTree,
     enabled: !isOperator,
   });
   const assignableGroupsQ = useQuery({
-    queryKey: ['groups', 'assignable'],
-    queryFn: () => api.listGroups({ assignable: true, page_size: 200 }),
+    queryKey: ['groups', 'assignable', groupScope],
+    queryFn: () => api.listGroups({ assignable: true, scope: groupScope, page_size: 200 }),
+    placeholderData: (prev) => prev,
   });
+
+  const sortedAssignableGroups = useMemo(() => {
+    const items = (assignableGroupsQ.data?.items ?? []).filter((g) => groupScope === 'all' || !g.system);
+    return [...items].sort((a, b) => Number(Boolean(a.system)) - Number(Boolean(b.system)));
+  }, [assignableGroupsQ.data?.items, groupScope]);
+
+  useEffect(() => {
+    if (groupScope === 'organization' && assignableGroupsQ.data && !assignableGroupsQ.isPlaceholderData) {
+      const visibleDNs = new Set(assignableGroupsQ.data.items.map((g) => g.dn.toLowerCase()));
+      setSelectedGroups((prev) => {
+        const next = prev.filter((dn) => visibleDNs.has(dn.toLowerCase()));
+        return next.length === prev.length ? prev : next;
+      });
+    }
+  }, [groupScope, assignableGroupsQ.data, assignableGroupsQ.isPlaceholderData]);
 
   if (!me) return null;
 
@@ -358,6 +380,16 @@ export function CreateUserPage() {
 
   const toggleGroup = (dn: string) => {
     setSelectedGroups((prev) => (prev.includes(dn) ? prev.filter((g) => g !== dn) : [...prev, dn]));
+  };
+
+  const handleToggleSystemGroups = (checked: boolean) => {
+    setShowSystemGroups(checked);
+    if (!checked) {
+      const systemDNs = new Set(
+        (assignableGroupsQ.data?.items ?? []).filter((g) => g.system).map((g) => g.dn.toLowerCase()),
+      );
+      setSelectedGroups((prev) => prev.filter((dn) => !systemDNs.has(dn.toLowerCase())));
+    }
   };
 
   const handleSimplifiedFieldChange = (key: string, value: string) => {
@@ -1105,25 +1137,47 @@ export function CreateUserPage() {
         </section>
 
         {/* Initial Groups */}
-        {(!isSimplified || ucCfg?.sections.groups) && (assignableGroupsQ.data?.items.length ?? 0) > 0 && (
+        {(!isSimplified || ucCfg?.sections.groups) && (sortedAssignableGroups.length > 0 || canToggleSystemGroups) && (
           <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs space-y-3">
-            <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">{t('users.groups')}</h2>
-            <div className="grid max-h-48 gap-2 overflow-y-auto sm:grid-cols-2">
-              {assignableGroupsQ.data!.items.map((g) => (
-                <label
-                  key={g.dn}
-                  className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm hover:bg-slate-50 cursor-pointer"
-                >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">{t('users.groups')}</h2>
+              {canToggleSystemGroups && (
+                <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-600 cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={selectedGroups.includes(g.dn)}
-                    onChange={() => toggleGroup(g.dn)}
+                    checked={showSystemGroups}
+                    onChange={(e) => handleToggleSystemGroups(e.target.checked)}
                     className="accent-indigo-600"
                   />
-                  <span className="truncate font-medium text-slate-800">{g.name}</span>
+                  <span>{t('users.showSystemGroups')}</span>
                 </label>
-              ))}
+              )}
             </div>
+            {sortedAssignableGroups.length === 0 ? (
+              <p className="text-xs text-slate-400">{t('app.noData')}</p>
+            ) : (
+              <div className="grid max-h-48 gap-2 overflow-y-auto sm:grid-cols-2">
+                {sortedAssignableGroups.map((g) => (
+                  <label
+                    key={g.dn}
+                    className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm hover:bg-slate-50 cursor-pointer"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={selectedGroups.includes(g.dn)}
+                      onChange={() => toggleGroup(g.dn)}
+                      className="accent-indigo-600"
+                    />
+                    <span className="min-w-0 flex-1 truncate font-medium text-slate-800">{g.name}</span>
+                    {g.system && (
+                      <span className="shrink-0 rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                        {t('groups.systemBadge')}
+                      </span>
+                    )}
+                  </label>
+                ))}
+              </div>
+            )}
           </section>
         )}
 

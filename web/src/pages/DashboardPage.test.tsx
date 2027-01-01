@@ -181,4 +181,36 @@ describe('DashboardPage', () => {
     expect(screen.getByRole('link', { name: /Заблокированных/i })).toHaveAttribute('href', '/users?status=locked');
     expect(screen.getByRole('link', { name: /Групп/i })).toHaveAttribute('href', '/groups');
   });
+
+  it('renders multiple allowed_ous DNs on separate lines instead of comma-joining them', async () => {
+    await i18n.changeLanguage('en');
+    const multiOUMe: MeResponse = {
+      ...sampleMe,
+      policy: {
+        ...sampleMe.policy,
+        allowed_ous: ['OU=Users,OU=Org,DC=lab,DC=local', 'OU=Groups,OU=Org,DC=lab,DC=local'],
+      },
+    };
+    vi.spyOn(api, 'me').mockResolvedValue(multiOUMe);
+    vi.spyOn(api, 'listUsers').mockResolvedValue({ items: [], total: 0, page: 1, page_size: 200, total_pages: 1 });
+    vi.spyOn(api, 'listGroups').mockResolvedValue({ items: [], total: 0, page: 1, page_size: 1, total_pages: 1 });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(['me'], multiOUMe);
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={['/']}>
+          <AuthProvider>
+            <Routes>
+              <Route path="/" element={<DashboardPage />} />
+            </Routes>
+          </AuthProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const first = await screen.findByTitle('OU=Users,OU=Org,DC=lab,DC=local');
+    const second = screen.getByTitle('OU=Groups,OU=Org,DC=lab,DC=local');
+    expect(first.closest('div')).not.toBe(second.closest('div'));
+  });
 });

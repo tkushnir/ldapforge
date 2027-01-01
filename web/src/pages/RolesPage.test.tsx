@@ -109,4 +109,61 @@ describe('RolesPage', () => {
     await user.click(screen.getByRole('button', { name: 'Validate on Server' }));
     expect(await screen.findByText('role[0]: match_groups must not be empty')).toBeInTheDocument();
   });
+
+  it('renders multi-DN scope lists on separate lines in the matrix and preserves DN commas in multiline builder textareas', async () => {
+    const user = userEvent.setup();
+    const multiDNRole: RoleDefinition = {
+      ...adminRole,
+      name: 'scoped-helpdesk',
+      display_name: 'Scoped Helpdesk',
+      match_groups: ['CN=Helpdesk,OU=Groups,DC=lab,DC=local', 'CN=Ops,OU=Groups,DC=lab,DC=local'],
+      scope: {
+        allowed_ous: ['OU=Users,OU=Org,DC=lab,DC=local', 'OU=Groups,OU=Org,DC=lab,DC=local'],
+        allowed_groups: ['OU=Groups,OU=Org,DC=lab,DC=local'],
+        denied_groups: ['CN=Builtin,DC=lab,DC=local', 'Domain Admins'],
+      },
+    };
+    vi.spyOn(api, 'rbacMatrix').mockResolvedValue({
+      roles: [multiDNRole],
+      yaml: 'roles:\n  - name: scoped-helpdesk\n',
+      configmap_yaml: 'apiVersion: v1\nkind: ConfigMap\n',
+    });
+    const validateSpy = vi.spyOn(api, 'rbacValidate').mockResolvedValue({
+      valid: true,
+      roles: [multiDNRole],
+      yaml: 'roles:\n  - name: scoped-helpdesk\n',
+    });
+
+    renderRolesPage();
+
+    // Active Role Matrix renders each DN on its own line (distinct elements, not comma-joined).
+    const match1 = await screen.findByTitle('CN=Helpdesk,OU=Groups,DC=lab,DC=local');
+    const match2 = screen.getByTitle('CN=Ops,OU=Groups,DC=lab,DC=local');
+    expect(match1.parentElement).not.toBe(match2.parentElement);
+
+    const ou1 = screen.getByTitle('OU=Users,OU=Org,DC=lab,DC=local');
+    const ou2 = screen.getAllByTitle('OU=Groups,OU=Org,DC=lab,DC=local')[0];
+    expect(ou1.closest('div')).not.toBe(ou2.closest('div'));
+    expect(screen.getByTitle('CN=Builtin,DC=lab,DC=local')).toBeInTheDocument();
+
+    // Builder uses newline-delimited textareas so commas inside DNs are never split on edit.
+    await user.click(screen.getByRole('button', { name: 'Visual YAML Builder' }));
+    const allowedGroupsTextarea = screen.getByDisplayValue('OU=Groups,OU=Org,DC=lab,DC=local') as HTMLTextAreaElement;
+    expect(allowedGroupsTextarea.tagName).toBe('TEXTAREA');
+
+    await user.type(allowedGroupsTextarea, '\nOU=Shared,DC=lab,DC=local');
+    await user.click(screen.getByRole('button', { name: 'Validate on Server' }));
+
+    expect(validateSpy).toHaveBeenCalledWith({
+      roles: [
+        expect.objectContaining({
+          scope: expect.objectContaining({
+            allowed_ous: ['OU=Users,OU=Org,DC=lab,DC=local', 'OU=Groups,OU=Org,DC=lab,DC=local'],
+            allowed_groups: ['OU=Groups,OU=Org,DC=lab,DC=local', 'OU=Shared,DC=lab,DC=local'],
+            denied_groups: ['CN=Builtin,DC=lab,DC=local', 'Domain Admins'],
+          }),
+        }),
+      ],
+    });
+  });
 });

@@ -26,39 +26,66 @@ func ouAllowed(allowedOUs []string, targetDN string) bool {
 	return false
 }
 
-func groupPermitted(allowed, denied []string, groupDN, groupName string) bool {
+func groupPermitted(allowed, denied, allowedOUs []string, groupDN, groupName string) bool {
 	if matchesGroupList(denied, groupDN, groupName) {
 		return false
 	}
-	return matchesGroupList(allowed, groupDN, groupName)
+	explicit, wildcard := matchGroupPatterns(allowed, groupDN, groupName)
+	if explicit {
+		return true
+	}
+	if !wildcard {
+		return false
+	}
+	return groupDN == "" || ouAllowed(allowedOUs, groupDN)
 }
 
 func matchesGroupList(patterns []string, groupDN, groupName string) bool {
+	explicit, wildcard := matchGroupPatterns(patterns, groupDN, groupName)
+	return explicit || wildcard
+}
+
+func matchGroupPatterns(patterns []string, groupDN, groupName string) (bool, bool) {
 	normDN := normalizeDN(groupDN)
 	normName := strings.ToLower(strings.TrimSpace(groupName))
-	if normName == "" {
+	if normName == "" && normDN != "" {
 		normName = strings.ToLower(extractFirstRDNValue(groupDN))
 	}
+	wildcard := false
 	for _, pat := range patterns {
 		pat = strings.TrimSpace(pat)
 		if pat == "" {
 			continue
 		}
 		if pat == "*" {
-			return true
+			wildcard = true
+			continue
 		}
-		normPat := normalizeDN(pat)
-		if normPat == normDN {
-			return true
+		if strings.Contains(pat, "=") {
+			normPat := normalizeDN(pat)
+			if normPat == "" {
+				continue
+			}
+			if normDN != "" {
+				if normPat == normDN || strings.HasSuffix(normDN, ","+normPat) {
+					return true, wildcard
+				}
+				continue
+			}
+			// Fallback when only groupName is supplied without a DN:
+			// only match CN=... patterns, never OU=/DC= container prefixes.
+			if normName != "" && strings.HasPrefix(normPat, "cn=") {
+				if patCN := strings.ToLower(extractFirstRDNValue(pat)); patCN != "" && patCN == normName {
+					return true, wildcard
+				}
+			}
+			continue
 		}
-		if strings.ToLower(pat) == normName && normName != "" {
-			return true
-		}
-		if patCN := strings.ToLower(extractFirstRDNValue(pat)); patCN != "" && patCN == normName {
-			return true
+		if normName != "" && strings.ToLower(pat) == normName {
+			return true, wildcard
 		}
 	}
-	return false
+	return false, wildcard
 }
 
 func fieldMatched(fields []string, fieldName string) bool {

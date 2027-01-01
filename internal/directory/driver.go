@@ -96,10 +96,11 @@ type AuthIdentity struct {
 }
 
 type GroupRef struct {
-	DN   string `json:"dn"`
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	Kind string `json:"kind,omitempty"`
+	DN               string `json:"dn"`
+	ID               string `json:"id"`
+	Name             string `json:"name"`
+	Kind             string `json:"kind,omitempty"`
+	CanManageMembers *bool  `json:"can_manage_members,omitempty"`
 }
 
 type MemberRef struct {

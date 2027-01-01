@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { Users, UserCheck, UserX, Lock, UsersRound, UserPlus, FolderTree, ShieldCheck } from 'lucide-react';
 import { api, hasCap } from '../api/client';
 import { useAuth } from '../auth/AuthContext';
+import { DnText } from '../components/DnText';
 
 export function DashboardPage() {
   const { t } = useTranslation();
@@ -124,8 +125,10 @@ export function DashboardPage() {
               <dd className="font-mono font-semibold text-slate-900">{me.capabilities.driver_name}</dd>
             </div>
             <div className="flex justify-between gap-4">
-              <dt className="text-slate-500">{t('dashboard.baseDN')}</dt>
-              <dd className="truncate font-mono text-xs text-slate-800">{me.directory.base_dn}</dd>
+              <dt className="shrink-0 text-slate-500">{t('dashboard.baseDN')}</dt>
+              <dd className="min-w-0 text-right font-mono text-xs text-slate-800">
+                <DnText dn={me.directory.base_dn} />
+              </dd>
             </div>
             <div className="flex justify-between">
               <dt className="text-slate-500">{t('dashboard.posixMode')}</dt>
@@ -174,8 +177,12 @@ export function DashboardPage() {
               <dd className="font-mono font-medium text-slate-900">{me.policy.ui_mode}</dd>
             </div>
             <div className="flex justify-between gap-4">
-              <dt className="text-slate-500">{t('dashboard.allowedOUs')}</dt>
-              <dd className="truncate font-mono text-xs text-slate-800">{me.policy.allowed_ous.join(', ')}</dd>
+              <dt className="shrink-0 text-slate-500">{t('dashboard.allowedOUs')}</dt>
+              <dd className="min-w-0 space-y-1 text-right font-mono text-xs text-slate-800">
+                {me.policy.allowed_ous.map((ou) => (
+                  <div key={ou}>{ou.includes('=') ? <DnText dn={ou} /> : ou}</div>
+                ))}
+              </dd>
             </div>
             <div className="pt-2">
               <dt className="mb-1.5 text-xs text-slate-500">Matched roles</dt>

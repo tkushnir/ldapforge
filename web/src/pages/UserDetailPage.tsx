@@ -19,7 +19,7 @@ import {
   AlertCircle,
   Camera,
 } from 'lucide-react';
-import { api, APIError, hasCap, fieldAllowed, OUNode, userAvatarUrl } from '../api/client';
+import { api, APIError, hasCap, fieldAllowed, ObjectScope, OUNode, userAvatarUrl } from '../api/client';
 import { useAuth } from '../auth/AuthContext';
 import { PasswordGeneratorModal } from '../components/PasswordGeneratorModal';
 import { ConfirmDeleteModal } from '../components/ConfirmDeleteModal';
@@ -45,6 +45,13 @@ export function UserDetailPage() {
   const { t, i18n } = useTranslation();
   const { me } = useAuth();
 
+  const isOperator = me?.policy.ui_mode === 'operator';
+  const canManageGroups =
+    hasCap(me?.policy, 'users', 'manage_groups') || hasCap(me?.policy, 'groups', 'manage_members');
+  const canToggleSystemGroups = !isOperator && canManageGroups;
+  const [showSystemGroups, setShowSystemGroups] = useState(false);
+  const groupScope: ObjectScope = canToggleSystemGroups && showSystemGroups ? 'all' : 'organization';
+
   const userQ = useQuery({
     queryKey: ['user', id],
     queryFn: () => api.getUser(id),
@@ -52,9 +59,10 @@ export function UserDetailPage() {
   });
 
   const assignableGroupsQ = useQuery({
-    queryKey: ['groups', 'assignable'],
-    queryFn: () => api.listGroups({ assignable: true, page_size: 200 }),
-    enabled: hasCap(me?.policy, 'users', 'manage_groups'),
+    queryKey: ['groups', 'assignable', groupScope],
+    queryFn: () => api.listGroups({ assignable: true, scope: groupScope, page_size: 200 }),
+    enabled: canManageGroups,
+    placeholderData: (prev) => prev,
   });
 
   const ouTreeQ = useQuery({
@@ -138,6 +146,17 @@ export function UserDetailPage() {
     setMoveTargetOU(u.ou || '');
   }, [u]);
 
+  useEffect(() => {
+    if (groupScope === 'organization' && selectedGroupDN && assignableGroupsQ.data && !assignableGroupsQ.isPlaceholderData) {
+      const stillVisible = assignableGroupsQ.data.items.some(
+        (g) => g.dn.toLowerCase() === selectedGroupDN.toLowerCase(),
+      );
+      if (!stillVisible) {
+        setSelectedGroupDN('');
+      }
+    }
+  }, [groupScope, selectedGroupDN, assignableGroupsQ.data, assignableGroupsQ.isPlaceholderData]);
+
   if (!me) return null;
   if (userQ.isLoading) return <div className="py-12 text-center text-slate-500">{t('app.loading')}</div>;
   if (userQ.error || !u) {
@@ -154,7 +173,6 @@ export function UserDetailPage() {
   const canDisable = hasCap(me.policy, 'users', 'disable');
   const canDelete = hasCap(me.policy, 'users', 'delete') && !u.protected;
   const canMove = hasCap(me.policy, 'users', 'move') && !u.protected;
-  const canManageGroups = hasCap(me.policy, 'users', 'manage_groups');
 
   const isVisible = (f: string) => fieldAllowed(me.policy.visible_fields, f);
   const isEditable = (f: string) => canUpdate && fieldAllowed(me.policy.editable_fields, f);
@@ -354,9 +372,21 @@ export function UserDetailPage() {
 
   const allOUs = ouTreeQ.data ? flattenOUs(ouTreeQ.data.tree) : [];
   const memberGroupDNs = new Set((u.groups ?? []).map((g) => g.dn.toLowerCase()));
-  const availableGroups = (assignableGroupsQ.data?.items ?? []).filter(
-    (g) => !memberGroupDNs.has(g.dn.toLowerCase()),
-  );
+  const availableGroups = (assignableGroupsQ.data?.items ?? [])
+    .filter((g) => (groupScope === 'all' || !g.system) && !memberGroupDNs.has(g.dn.toLowerCase()))
+    .sort((a, b) => Number(Boolean(a.system)) - Number(Boolean(b.system)));
+
+  const handleToggleSystemGroups = (checked: boolean) => {
+    setShowSystemGroups(checked);
+    if (!checked && selectedGroupDN) {
+      const picked = (assignableGroupsQ.data?.items ?? []).find(
+        (g) => g.dn.toLowerCase() === selectedGroupDN.toLowerCase(),
+      );
+      if (!picked || picked.system) {
+        setSelectedGroupDN('');
+      }
+    }
+  };
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
@@ -813,7 +843,20 @@ export function UserDetailPage() {
 
           {/* Group Memberships */}
           <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs space-y-4">
-            <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">{t('users.groups')}</h2>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">{t('users.groups')}</h2>
+              {canToggleSystemGroups && (
+                <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-600 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={showSystemGroups}
+                    onChange={(e) => handleToggleSystemGroups(e.target.checked)}
+                    className="accent-indigo-600"
+                  />
+                  <span>{t('users.showSystemGroups')}</span>
+                </label>
+              )}
+            </div>
             <div className="flex flex-wrap gap-2">
               {(u.groups ?? []).length === 0 ? (
                 <span className="text-sm text-slate-400">{t('app.noData')}</span>
@@ -826,7 +869,7 @@ export function UserDetailPage() {
                     <Link to={`/groups/${g.id}`} className="hover:text-indigo-600 hover:underline">
                       {g.name}
                     </Link>
-                    {canManageGroups && (
+                    {canManageGroups && g.can_manage_members !== false && (
                       <button
                         type="button"
                         disabled={busy}
@@ -851,7 +894,7 @@ export function UserDetailPage() {
                   <option value="">{t('users.selectGroup')}</option>
                   {availableGroups.map((g) => (
                     <option key={g.dn} value={g.dn}>
-                      {g.name}
+                      {g.system ? `${g.name} (${t('groups.systemBadge')})` : g.name}
                     </option>
                   ))}
                 </select>

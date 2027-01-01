@@ -264,6 +264,21 @@ When migrating users from **OpenLDAP** (`inetOrgPerson`) to **Samba AD** (`user`
 - **Migration caveats:** OpenLDAP `roomNumber` is multi-valued, whereas Samba AD `physicalDeliveryOfficeName` is single-valued (maximum 128 characters). If an OpenLDAP entry contains multiple `roomNumber` values, join them into a single string (e.g. `"402, 405"`); if both `physicalDeliveryOfficeName` and `roomNumber` were populated in OpenLDAP, combine them or decide precedence during migration.
 - **Usage in LDAPForge:** On Samba AD, configure `key: physicalDeliveryOfficeName` with a custom label (e.g. `{ en: "Room Number", ru: "Номер комнаты" }`) in `ui.user_create.fields`. If your Samba AD schema *is* extended to allow `roomNumber` on `user` (directly or via an `AUXILIARY` class), LDAPForge automatically detects it at runtime (`supports_room_number: true`) and enables `roomNumber` in both the creation form and the User Detail card.
 
+## RBAC Group Scope & Picker Filtering
+
+In `roles.yaml` (`ROLES_FILE` / `ROLES_YAML` / Helm `rolesYAML`), group membership permissions (`users: [manage_groups]` or `groups: [manage_members]`) are evaluated per role using `scope.allowed_ous`, `scope.allowed_groups`, and `scope.denied_groups`:
+
+- **Supported patterns in `allowed_groups` and `denied_groups`:**
+  - `"*"` — wildcard matching any group.
+  - Plain group CN (without `=`, e.g. `"VPN-Users"`, `"Domain Admins"`) — case-insensitive CN match.
+  - Exact group DN (e.g. `"CN=All-Staff,OU=Groups,DC=example,DC=com"`) — strictly matches that exact DN (never falls back to matching a same-CN group in another OU).
+  - OU / container DN suffix (e.g. `"OU=Groups,OU=Org,DC=example,DC=com"` in `allowed_groups`, or `"CN=Builtin,DC=example,DC=com"` in `denied_groups`) — matches all groups inside that subtree.
+- **Interaction between `allowed_ous` and `allowed_groups`:**
+  - `denied_groups` always takes precedence within the same role.
+  - When a role grants group access via wildcard `allowed_groups: ["*"]`, the target group's DN must also be inside `scope.allowed_ous` (automatically excluding `CN=Builtin` and `CN=Users` for OU-scoped roles such as helpdesk).
+  - Explicit entries in `allowed_groups` (group CNs, exact group DNs, or OU suffixes) are allowed independently of `scope.allowed_ous`, enabling clean separation between user OUs (`allowed_ous: ["OU=Users,OU=Org,DC=example,DC=com"]`) and group OUs (`allowed_groups: ["OU=Groups,OU=Org,DC=example,DC=com"]`).
+- **UI group pickers:** Both the Create User form and the User Detail group membership picker query `scope=organization` by default (hiding built-in / system groups). Roles with `ui_mode: tree` have a **Show built-in / system groups** checkbox to switch to `scope=all`; `ui_mode: operator` roles always stay on `scope=organization`.
+
 ## OIDC Integration
 
 ### Authentik

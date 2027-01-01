@@ -613,6 +613,14 @@ func maskUserFields(u directory.User, p *rbac.EffectivePolicy) directory.User {
 	if !p.IsFieldVisible("posix") && !p.IsFieldVisible("uidNumber") && !p.IsFieldVisible("gecos") {
 		u.POSIX = nil
 	}
+	if len(u.Groups) > 0 {
+		groups := make([]directory.GroupRef, len(u.Groups))
+		for i, g := range u.Groups {
+			g.CanManageMembers = new(p.CanManageGroupMembership(u.DN, g.DN, g.Name))
+			groups[i] = g
+		}
+		u.Groups = groups
+	}
 	return u
 }
 

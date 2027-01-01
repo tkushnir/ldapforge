@@ -1176,3 +1176,176 @@ func TestAPIMeExposesLocalizedOtherMailboxLabel(t *testing.T) {
 		t.Fatalf("unexpected ui.user_create payload: %+v", resp.UI.UserCreate)
 	}
 }
+
+func TestAPIGroupScopeAssignableAndUserGroupCanManage(t *testing.T) {
+	roles := []config.RoleDefinition{
+		{
+			Name:        "admin",
+			DisplayName: "Administrator",
+			MatchGroups: []string{"LDAPForge-Admins"},
+			UIMode:      config.UIModeTree,
+			Capabilities: config.ResourceCapabilities{
+				Users:  []string{config.ActionRead, config.ActionManageGroups},
+				Groups: []string{config.ActionRead, config.ActionManageMembers},
+			},
+			Scope: config.RoleScope{
+				AllowedOUs:    []string{"*"},
+				AllowedGroups: []string{"*"},
+			},
+			Fields: config.RoleFields{
+				Users: config.FieldPolicy{Visible: []string{"*"}, Editable: []string{"*"}},
+			},
+		},
+		{
+			Name:        "scoped-helpdesk",
+			DisplayName: "Scoped Helpdesk",
+			MatchGroups: []string{"HR-Operators"},
+			UIMode:      config.UIModeTree,
+			Capabilities: config.ResourceCapabilities{
+				Users:  []string{config.ActionRead, config.ActionManageGroups},
+				Groups: []string{config.ActionRead, config.ActionManageMembers},
+			},
+			Scope: config.RoleScope{
+				AllowedOUs:    []string{"OU=Org,DC=lab,DC=local"},
+				AllowedGroups: []string{"*"},
+				DeniedGroups:  []string{"OU=Restricted,OU=Org,DC=lab,DC=local"},
+			},
+			Fields: config.RoleFields{
+				Users: config.FieldPolicy{Visible: []string{"*"}, Editable: []string{"*"}},
+			},
+		},
+	}
+
+	devsDN := "CN=Devs,OU=Groups,OU=Org,DC=lab,DC=local"
+	secretDN := "CN=Secret,OU=Restricted,OU=Org,DC=lab,DC=local"
+	builtinDN := "CN=Backup Operators,CN=Builtin,DC=lab,DC=local"
+	aliceDN := "CN=Alice,OU=Users,OU=Org,DC=lab,DC=local"
+
+	drv := &mockDriver{
+		users: map[string]directory.User{
+			aliceDN: {
+				DN:          aliceDN,
+				ID:          directory.EncodeDN(aliceDN),
+				Username:    "alice",
+				DisplayName: "Alice",
+				OU:          "OU=Users,OU=Org,DC=lab,DC=local",
+				Enabled:     true,
+				Groups: []directory.GroupRef{
+					{DN: devsDN, ID: directory.EncodeDN(devsDN), Name: "Devs"},
+					{DN: secretDN, ID: directory.EncodeDN(secretDN), Name: "Secret"},
+					{DN: builtinDN, ID: directory.EncodeDN(builtinDN), Name: "Backup Operators"},
+				},
+			},
+		},
+		groups: map[string]directory.Group{
+			devsDN:    {DN: devsDN, ID: directory.EncodeDN(devsDN), Name: "Devs", Kind: "ad_group", System: false},
+			secretDN:  {DN: secretDN, ID: directory.EncodeDN(secretDN), Name: "Secret", Kind: "ad_group", System: false},
+			builtinDN: {DN: builtinDN, ID: directory.EncodeDN(builtinDN), Name: "Backup Operators", Kind: "ad_group", System: true},
+		},
+	}
+
+	cfg := &config.Config{
+		LDAP: config.LDAPConfig{Driver: config.DriverSambaAD, BaseDN: "DC=lab,DC=local"},
+		Auth: config.AuthConfig{
+			SessionSecret: "0123456789abcdef0123456789abcdef",
+			SessionTTL:    time.Hour,
+			CookieName:    "ldapforge_session",
+			LDAPEnabled:   true,
+		},
+		Roles: roles,
+	}
+	sm, err := auth.NewSessionManager(cfg.Auth.SessionSecret, cfg.Auth.CookieName, false, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lim := auth.NewLoginLimiter(100, 100)
+	defer lim.Close()
+	slogger := slog.New(slog.DiscardHandler)
+	srv := NewServer(Dependencies{
+		Config:   cfg,
+		Driver:   drv,
+		RBAC:     rbac.NewEngine(roles),
+		Sessions: sm,
+		Limiter:  lim,
+		Audit:    audit.NewLogger(slogger),
+		Metrics:  metrics.New(),
+		Logger:   slogger,
+		Version:  "test",
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Admin with scope=organization sees only non-system assignable groups.
+	adminCookies, adminCSRF := loginAs(t, ts.URL, "admin")
+	r := doReq(t, http.MethodGet, ts.URL+"/api/v1/groups?assignable=true&scope=organization&page_size=200", adminCookies, adminCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("admin list org groups failed: %d", r.StatusCode)
+	}
+	var orgPage directory.PageResult[groupView]
+	_ = json.NewDecoder(r.Body).Decode(&orgPage)
+	r.Body.Close()
+	if orgPage.Total != 2 {
+		t.Fatalf("expected 2 organization assignable groups for admin, got %d (%+v)", orgPage.Total, orgPage.Items)
+	}
+	for _, g := range orgPage.Items {
+		if g.System {
+			t.Fatalf("unexpected system group in organization scope: %+v", g)
+		}
+	}
+
+	// Admin with scope=all sees all 3 assignable groups including Backup Operators.
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/groups?assignable=true&scope=all&page_size=200", adminCookies, adminCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("admin list all groups failed: %d", r.StatusCode)
+	}
+	var allPage directory.PageResult[groupView]
+	_ = json.NewDecoder(r.Body).Decode(&allPage)
+	r.Body.Close()
+	if allPage.Total != 3 {
+		t.Fatalf("expected 3 total assignable groups for admin, got %d", allPage.Total)
+	}
+
+	// Scoped helpdesk even with scope=all only sees Devs (Secret denied by OU suffix, Backup Operators outside allowed_ous).
+	hdCookies, hdCSRF := loginAs(t, ts.URL, "hrop")
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/groups?assignable=true&scope=all&page_size=200", hdCookies, hdCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("helpdesk list all groups failed: %d", r.StatusCode)
+	}
+	var hdPage directory.PageResult[groupView]
+	_ = json.NewDecoder(r.Body).Decode(&hdPage)
+	r.Body.Close()
+	if hdPage.Total != 1 || hdPage.Items[0].DN != devsDN {
+		t.Fatalf("expected only Devs assignable for scoped helpdesk, got %+v", hdPage.Items)
+	}
+
+	// GET /api/v1/users/:id populates per-group can_manage_members according to actor RBAC.
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/users/"+directory.EncodeDN(aliceDN), hdCookies, hdCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("helpdesk get user failed: %d", r.StatusCode)
+	}
+	var userResp directory.User
+	_ = json.NewDecoder(r.Body).Decode(&userResp)
+	r.Body.Close()
+	if len(userResp.Groups) != 3 {
+		t.Fatalf("expected 3 groups on user, got %d", len(userResp.Groups))
+	}
+	canManageByName := map[string]bool{}
+	for _, g := range userResp.Groups {
+		if g.CanManageMembers == nil {
+			t.Fatalf("expected can_manage_members populated for group %q", g.Name)
+		}
+		canManageByName[g.Name] = *g.CanManageMembers
+	}
+	if !canManageByName["Devs"] || canManageByName["Secret"] || canManageByName["Backup Operators"] {
+		t.Fatalf("unexpected can_manage_members flags: %+v", canManageByName)
+	}
+
+	// Direct attempt to assign Backup Operators as scoped helpdesk is rejected with 403.
+	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/users/"+directory.EncodeDN(aliceDN)+"/groups", hdCookies, hdCSRF, map[string]string{
+		"group_dn": builtinDN,
+	})
+	r.Body.Close()
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 assigning built-in group outside allowed_ous, got %d", r.StatusCode)
+	}
+}

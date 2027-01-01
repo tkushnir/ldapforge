@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import yaml from 'js-yaml';
 import { Copy, Check, Download, Plus, Trash2, CheckCircle2, AlertCircle, ShieldCheck } from 'lucide-react';
 import { api, RoleDefinition } from '../api/client';
+import { DnText } from '../components/DnText';
 
 const USER_CAPS = ['read', 'create', 'update', 'reset_password', 'unlock', 'disable', 'delete', 'move', 'manage_groups'];
 const GROUP_CAPS = ['read', 'create', 'update', 'delete', 'move', 'manage_members'];
@@ -15,6 +16,36 @@ function splitList(val: string): string[] {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+function splitLinesRaw(val: string): string[] {
+  if (val === '') return [];
+  return val.split(/\r?\n/);
+}
+
+function cleanList(items: string[] | undefined): string[] {
+  return (items ?? []).map((s) => s.trim()).filter(Boolean);
+}
+
+function sanitizeRoles(roles: RoleDefinition[]): RoleDefinition[] {
+  return roles.map((r) => ({
+    ...r,
+    match_groups: cleanList(r.match_groups),
+    scope: {
+      ...r.scope,
+      allowed_ous: cleanList(r.scope.allowed_ous),
+      allowed_groups: cleanList(r.scope.allowed_groups),
+      denied_groups: cleanList(r.scope.denied_groups),
+    },
+    fields: {
+      ...r.fields,
+      users: {
+        ...r.fields.users,
+        visible: cleanList(r.fields.users.visible),
+        editable: cleanList(r.fields.users.editable),
+      },
+    },
+  }));
 }
 
 function formatHelmValues(rolesYaml: string): string {
@@ -60,7 +91,8 @@ export function RolesPage() {
     }
   }, [matrixQ.data, draftRoles.length]);
 
-  const previewYaml = yaml.dump({ roles: draftRoles }, { indent: 2, lineWidth: 120 });
+  const sanitizedRoles = sanitizeRoles(draftRoles);
+  const previewYaml = yaml.dump({ roles: sanitizedRoles }, { indent: 2, lineWidth: 120 });
 
   const updateRole = (idx: number, patch: Partial<RoleDefinition>) => {
     setDraftRoles((prev) => prev.map((r, i) => (i === idx ? { ...r, ...patch } : r)));
@@ -108,7 +140,7 @@ export function RolesPage() {
 
   const handleValidate = async () => {
     try {
-      const res = await api.rbacValidate({ roles: draftRoles });
+      const res = await api.rbacValidate({ roles: sanitizeRoles(draftRoles) });
       setValidation(res);
     } catch (err) {
       setValidation({
@@ -201,9 +233,11 @@ export function RolesPage() {
                       <div className="font-mono text-xs text-slate-500">{r.name}</div>
                     </td>
                     <td className="px-4 py-3 align-top">
-                      <div className="flex flex-wrap gap-1">
+                      <div className="flex flex-col items-start gap-1">
                         {r.match_groups.map((g) => (
-                          <span key={g} className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700">{g}</span>
+                          <span key={g} className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700">
+                            {g.includes('=') ? <DnText dn={g} /> : g}
+                          </span>
                         ))}
                       </div>
                     </td>
@@ -221,11 +255,36 @@ export function RolesPage() {
                       <div>groups: [{r.capabilities.groups.join(', ')}]</div>
                       <div>ous: [{r.capabilities.ous.join(', ')}]</div>
                     </td>
-                    <td className="px-4 py-3 align-top text-xs space-y-1 font-mono text-slate-600">
-                      <div>OUs: {r.scope.allowed_ous.join(', ')}</div>
-                      <div>Groups+: {r.scope.allowed_groups.join(', ') || 'none'}</div>
+                    <td className="px-4 py-3 align-top text-xs space-y-2 font-mono text-slate-600">
+                      <div>
+                        <div className="font-sans text-[11px] font-medium text-slate-400">OUs</div>
+                        <div className="space-y-0.5">
+                          {r.scope.allowed_ous.map((ou) => (
+                            <div key={ou}>{ou.includes('=') ? <DnText dn={ou} /> : ou}</div>
+                          ))}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="font-sans text-[11px] font-medium text-slate-400">Groups+</div>
+                        {r.scope.allowed_groups.length === 0 ? (
+                          <div>none</div>
+                        ) : (
+                          <div className="space-y-0.5">
+                            {r.scope.allowed_groups.map((g) => (
+                              <div key={g}>{g.includes('=') ? <DnText dn={g} /> : g}</div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
                       {(r.scope.denied_groups?.length ?? 0) > 0 && (
-                        <div className="text-rose-700">Groups-: {r.scope.denied_groups!.join(', ')}</div>
+                        <div className="text-rose-700">
+                          <div className="font-sans text-[11px] font-medium text-rose-500">Groups-</div>
+                          <div className="space-y-0.5">
+                            {r.scope.denied_groups!.map((g) => (
+                              <div key={g}>{g.includes('=') ? <DnText dn={g} /> : g}</div>
+                            ))}
+                          </div>
+                        </div>
                       )}
                     </td>
                   </tr>
@@ -290,37 +349,37 @@ export function RolesPage() {
               <div className="grid gap-3 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-600">{t('roles.matchGroups')}</label>
-                  <input
-                    type="text"
-                    value={role.match_groups.join(', ')}
-                    onChange={(e) => updateRole(idx, { match_groups: splitList(e.target.value) })}
+                  <textarea
+                    rows={3}
+                    value={role.match_groups.join('\n')}
+                    onChange={(e) => updateRole(idx, { match_groups: splitLinesRaw(e.target.value) })}
                     className="w-full rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-xs"
                   />
                 </div>
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-600">{t('roles.allowedOUs')}</label>
-                  <input
-                    type="text"
-                    value={role.scope.allowed_ous.join(', ')}
-                    onChange={(e) => updateRole(idx, { scope: { ...role.scope, allowed_ous: splitList(e.target.value) } })}
+                  <textarea
+                    rows={3}
+                    value={role.scope.allowed_ous.join('\n')}
+                    onChange={(e) => updateRole(idx, { scope: { ...role.scope, allowed_ous: splitLinesRaw(e.target.value) } })}
                     className="w-full rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-xs"
                   />
                 </div>
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-600">{t('roles.allowedGroups')}</label>
-                  <input
-                    type="text"
-                    value={role.scope.allowed_groups.join(', ')}
-                    onChange={(e) => updateRole(idx, { scope: { ...role.scope, allowed_groups: splitList(e.target.value) } })}
+                  <textarea
+                    rows={3}
+                    value={role.scope.allowed_groups.join('\n')}
+                    onChange={(e) => updateRole(idx, { scope: { ...role.scope, allowed_groups: splitLinesRaw(e.target.value) } })}
                     className="w-full rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-xs"
                   />
                 </div>
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-600">{t('roles.deniedGroups')}</label>
-                  <input
-                    type="text"
-                    value={(role.scope.denied_groups ?? []).join(', ')}
-                    onChange={(e) => updateRole(idx, { scope: { ...role.scope, denied_groups: splitList(e.target.value) } })}
+                  <textarea
+                    rows={3}
+                    value={(role.scope.denied_groups ?? []).join('\n')}
+                    onChange={(e) => updateRole(idx, { scope: { ...role.scope, denied_groups: splitLinesRaw(e.target.value) } })}
                     className="w-full rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-xs"
                   />
                 </div>

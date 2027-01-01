@@ -143,6 +143,7 @@ export interface GroupRef {
   id: string;
   name: string;
   kind?: string;
+  can_manage_members?: boolean;
 }
 
 export interface MemberRef {

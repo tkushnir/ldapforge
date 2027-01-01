@@ -186,3 +186,173 @@ func TestAllRolesGroupOURBACAndNilPolicyChecks(t *testing.T) {
 		t.Error("operator must not edit user fields outside AllowedOUs")
 	}
 }
+
+func TestGroupMembershipWildcardScopedByAllowedOUs(t *testing.T) {
+	roles := []config.RoleDefinition{
+		{
+			Name:        "org-helpdesk",
+			DisplayName: "Org Helpdesk",
+			MatchGroups: []string{"Org-Helpdesk"},
+			UIMode:      config.UIModeTree,
+			Capabilities: config.ResourceCapabilities{
+				Users:  []string{config.ActionRead, config.ActionManageGroups},
+				Groups: []string{config.ActionRead, config.ActionManageMembers},
+			},
+			Scope: config.RoleScope{
+				AllowedOUs:    []string{"OU=Org,DC=lab,DC=local"},
+				AllowedGroups: []string{"*"},
+				DeniedGroups:  []string{"Domain Admins"},
+			},
+			Fields: config.RoleFields{
+				Users: config.FieldPolicy{Visible: []string{"*"}, Editable: []string{"*"}},
+			},
+		},
+		{
+			Name:        "mixed-wildcard",
+			DisplayName: "Mixed Wildcard",
+			MatchGroups: []string{"Mixed-Wildcard"},
+			UIMode:      config.UIModeTree,
+			Capabilities: config.ResourceCapabilities{
+				Users: []string{config.ActionRead, config.ActionManageGroups},
+			},
+			Scope: config.RoleScope{
+				AllowedOUs:    []string{"OU=Org,DC=lab,DC=local"},
+				AllowedGroups: []string{"*", "CN=Shared-VPN,OU=External,DC=lab,DC=local"},
+			},
+			Fields: config.RoleFields{
+				Users: config.FieldPolicy{Visible: []string{"*"}, Editable: []string{"*"}},
+			},
+		},
+	}
+
+	eng := NewEngine(roles)
+	hd := eng.Resolve([]string{"Org-Helpdesk"})
+	if hd == nil {
+		t.Fatal("expected org-helpdesk policy")
+	}
+	userDN := "CN=Alice,OU=Users,OU=Org,DC=lab,DC=local"
+	if !hd.CanManageGroupMembership(userDN, "CN=Devs,OU=Groups,OU=Org,DC=lab,DC=local", "Devs") {
+		t.Error("expected wildcard allowed_groups to allow group inside allowed_ous")
+	}
+	if hd.CanManageGroupMembership(userDN, "CN=Backup Operators,CN=Builtin,DC=lab,DC=local", "Backup Operators") {
+		t.Error("expected wildcard allowed_groups to reject CN=Builtin group outside allowed_ous")
+	}
+	if hd.CanManageGroupMembership(userDN, "CN=Domain Users,CN=Users,DC=lab,DC=local", "Domain Users") {
+		t.Error("expected wildcard allowed_groups to reject CN=Users group outside allowed_ous")
+	}
+	if hd.CanManageGroupMembership("", "CN=Backup Operators,CN=Builtin,DC=lab,DC=local", "Backup Operators") {
+		t.Error("expected assignable check with empty userDN to still reject group outside allowed_ous")
+	}
+
+	// Explicit group DN alongside "*" works even outside allowed_ous, while other external groups remain blocked.
+	mixed := eng.Resolve([]string{"Mixed-Wildcard"})
+	if mixed == nil {
+		t.Fatal("expected mixed-wildcard policy")
+	}
+	if !mixed.CanManageGroupMembership(userDN, "CN=Shared-VPN,OU=External,DC=lab,DC=local", "Shared-VPN") {
+		t.Error("expected explicit group DN alongside '*' to be permitted outside allowed_ous")
+	}
+	if !mixed.CanManageGroupMembership(userDN, "CN=Devs,OU=Groups,OU=Org,DC=lab,DC=local", "Devs") {
+		t.Error("expected wildcard branch to still permit groups inside allowed_ous")
+	}
+	if mixed.CanManageGroupMembership(userDN, "CN=Other,OU=External,DC=lab,DC=local", "Other") {
+		t.Error("expected unlisted group outside allowed_ous to remain blocked")
+	}
+}
+
+func TestGroupPatternOUSuffixesAndStrictDNMatching(t *testing.T) {
+	roles := []config.RoleDefinition{
+		{
+			Name:        "ou-scoped-groups",
+			DisplayName: "OU Scoped Groups",
+			MatchGroups: []string{"OU-Scoped"},
+			UIMode:      config.UIModeOperator,
+			Capabilities: config.ResourceCapabilities{
+				Users: []string{config.ActionRead, config.ActionManageGroups},
+			},
+			Scope: config.RoleScope{
+				AllowedOUs:    []string{"OU=Users,OU=Org,DC=lab,DC=local"},
+				AllowedGroups: []string{"OU=Groups,OU=Org,DC=lab,DC=local"},
+				DeniedGroups:  []string{"OU=Restricted,OU=Groups,OU=Org,DC=lab,DC=local"},
+			},
+			Fields: config.RoleFields{
+				Users: config.FieldPolicy{Visible: []string{"*"}, Editable: []string{"*"}},
+			},
+		},
+		{
+			Name:        "strict-dn-group",
+			DisplayName: "Strict DN Group",
+			MatchGroups: []string{"Strict-DN"},
+			UIMode:      config.UIModeOperator,
+			Capabilities: config.ResourceCapabilities{
+				Users: []string{config.ActionRead, config.ActionManageGroups},
+			},
+			Scope: config.RoleScope{
+				AllowedOUs:    []string{"*"},
+				AllowedGroups: []string{"CN=AppAdmins,OU=AppA,DC=lab,DC=local"},
+			},
+			Fields: config.RoleFields{
+				Users: config.FieldPolicy{Visible: []string{"*"}, Editable: []string{"*"}},
+			},
+		},
+		{
+			Name:        "deny-builtin-container",
+			DisplayName: "Deny Builtin Container",
+			MatchGroups: []string{"Deny-Builtin"},
+			UIMode:      config.UIModeTree,
+			Capabilities: config.ResourceCapabilities{
+				Users: []string{config.ActionRead, config.ActionManageGroups},
+			},
+			Scope: config.RoleScope{
+				AllowedOUs:    []string{"*"},
+				AllowedGroups: []string{"*"},
+				DeniedGroups:  []string{"CN=Builtin,DC=lab,DC=local"},
+			},
+			Fields: config.RoleFields{
+				Users: config.FieldPolicy{Visible: []string{"*"}, Editable: []string{"*"}},
+			},
+		},
+	}
+
+	eng := NewEngine(roles)
+	userDN := "CN=Alice,OU=Users,OU=Org,DC=lab,DC=local"
+
+	ouScoped := eng.Resolve([]string{"OU-Scoped"})
+	if !ouScoped.CanManageGroupMembership(userDN, "CN=Staff,OU=Groups,OU=Org,DC=lab,DC=local", "Staff") {
+		t.Error("expected group directly in allowed_groups OU suffix to be permitted")
+	}
+	if !ouScoped.CanManageGroupMembership(userDN, "CN=Team,OU=Sub,OU=Groups,OU=Org,DC=lab,DC=local", "Team") {
+		t.Error("expected nested group under allowed_groups OU suffix to be permitted")
+	}
+	if ouScoped.CanManageGroupMembership(userDN, "CN=Secret,OU=Restricted,OU=Groups,OU=Org,DC=lab,DC=local", "Secret") {
+		t.Error("expected denied_groups OU suffix to override allowed_groups OU suffix")
+	}
+	if ouScoped.CanManageGroupMembership(userDN, "CN=Groups,CN=Users,DC=lab,DC=local", "Groups") {
+		t.Error("OU=Groups,... pattern must NOT match a group named 'Groups' outside that OU")
+	}
+	if ouScoped.CanManageGroupMembership(userDN, "CN=Fake,OU=MyGroups,OU=Org,DC=lab,DC=local", "Fake") {
+		t.Error("OU suffix matching must respect DN comma boundary")
+	}
+	if ouScoped.CanManageGroupMembership(userDN, "", "Groups") {
+		t.Error("OU=Groups,... pattern must NOT fall back to CN matching when groupDN is empty")
+	}
+
+	strict := eng.Resolve([]string{"Strict-DN"})
+	if !strict.CanManageGroupMembership(userDN, "CN=AppAdmins,OU=AppA,DC=lab,DC=local", "AppAdmins") {
+		t.Error("expected exact DN match for CN=AppAdmins,OU=AppA")
+	}
+	if strict.CanManageGroupMembership(userDN, "CN=AppAdmins,OU=AppB,DC=lab,DC=local", "AppAdmins") {
+		t.Error("full DN pattern must NOT match a same-CN group in a different OU")
+	}
+	if !strict.CanManageGroupMembership(userDN, "", "AppAdmins") {
+		t.Error("expected CN=... pattern fallback when caller omits groupDN")
+	}
+
+	denyBuiltin := eng.Resolve([]string{"Deny-Builtin"})
+	if denyBuiltin.CanManageGroupMembership(userDN, "CN=Backup Operators,CN=Builtin,DC=lab,DC=local", "Backup Operators") {
+		t.Error("expected CN=Builtin container in denied_groups to block built-in groups")
+	}
+	if !denyBuiltin.CanManageGroupMembership(userDN, "CN=Staff,OU=Groups,OU=Org,DC=lab,DC=local", "Staff") {
+		t.Error("expected non-builtin group to remain permitted")
+	}
+}
