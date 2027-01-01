@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1] - 2027-01-01
+
+### Changed
+- **Hide Empty System-Group Toggle in Pickers (`CreateUserPage`, `UserDetailPage`):**
+  - Updated `GET /api/v1/groups?assignable=true` (`handleListGroups`) to query the driver with `Scope: ""` and return `has_assignable_system_groups` alongside the paginated `items` filtered by the requested `scope`, without any additional LDAP round-trips.
+  - Hid the **Show built-in / system groups** checkbox in `CreateUserPage` and `UserDetailPage` whenever the actor has no assignable system groups (`has_assignable_system_groups: false`), preventing an empty toggle for OU-scoped roles and directories without assignable system groups.
+- **Read-Only Metadata for Protected / Unmanaged Groups (`GroupDetailPage`):**
+  - Added per-group `can_update` (`CanGroup("update", g.DN) && !g.Protected`) and `can_delete` (`CanGroup("delete", g.DN) && !g.Protected`) flags to `GET /api/v1/groups/:id` and group list views.
+  - Updated `GroupDetailPage` to use `can_update` / `can_delete` so `Description` and `GID Number` fields are rendered read-only (and Save/Delete buttons hidden) for protected built-in groups and groups outside the actor's `allowed_ous`.
+
 ## [0.8.0] - 2027-01-01
 
 ### Added
