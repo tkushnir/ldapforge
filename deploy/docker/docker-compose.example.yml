@@ -19,6 +19,8 @@ services:
       LDAP_BASE_DN: "DC=corp,DC=local"
       LDAP_BIND_DN: "CN=svc-ldapforge,CN=Users,DC=corp,DC=local"
       LDAP_BIND_PASSWORD: "${LDAP_BIND_PASSWORD}"
+      # Strategy for auto-filling CN on user creation: "display_name" (default) or "username" (sAMAccountName / uid)
+      LDAP_DEFAULT_CN: "display_name"
       # Hybrid POSIX mode: "disabled" (SSSD/RID) or "rfc2307" (stored in directory with uniqueness check)
       POSIX_MODE: "disabled"
       POSIX_AUTO_ALLOCATE: "true"

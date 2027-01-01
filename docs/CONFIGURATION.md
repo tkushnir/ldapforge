@@ -30,6 +30,7 @@ Use `ldapforge --validate-config` to verify configuration before deployment.
 | `LDAP_BIND_PASSWORD` / `LDAP_BIND_PASSWORD_FILE` | *(required)* | Service Account password (or mounted secret file) |
 | `LDAP_USER_BASE_DN` | auto | Default OU/container for user creation |
 | `LDAP_GROUP_BASE_DN` | auto | Default OU/container for group creation |
+| `LDAP_DEFAULT_CN` | `display_name` | Auto-fill strategy for user `cn` when omitted on creation: `display_name` (falls back to username if empty) or `username` (`sAMAccountName` / `uid`). YAML key: `ldap.default_cn` / Helm `config.ldap.defaultCN` |
 | `LDAP_UPN_DOMAIN` | derived from BaseDN | Samba AD UPN suffix (e.g. `corp.local`) |
 | `LDAP_PAGE_SIZE` | `500` | RFC 2696 paged search page size |
 | `OPENLDAP_GROUP_CLASS` | `groupOfNames` | Default group class for OpenLDAP (`groupOfNames` or `posixGroup`) |

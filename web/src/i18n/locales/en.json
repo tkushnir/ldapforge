@@ -86,6 +86,8 @@
     "username": "Username",
     "cn": "Full Name (CN)",
     "cnPlaceholder": "Auto from display name or username",
+    "cnPlaceholderUsername": "Auto from username",
+    "cnAutoPreview": "Auto: {{value}}",
     "displayName": "Display Name",
     "givenName": "First Name",
     "middleName": "Middle Name",

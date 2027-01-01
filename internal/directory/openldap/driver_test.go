@@ -995,3 +995,49 @@ func TestOpenLDAPProfileFieldsAndTelegramAuxClass(t *testing.T) {
 		t.Fatalf("expected telegram and otherMailbox cleared, got %+v (err=%v)", cleared, err)
 	}
 }
+
+func TestDefaultCNUsernameAndOverride(t *testing.T) {
+	ctx := t.Context()
+	dc := newMockOpenLDAPServer(t)
+
+	// 1. Default mode ("display_name"): CN defaults to DisplayName when omitted.
+	drvDisplay := newMockOpenLDAPDriver(t, []string{dc.URL()}, config.FailoverModePriority)
+	uDisplay, err := drvDisplay.CreateUser(ctx, directory.CreateUserInput{
+		Username:    "asmith",
+		DisplayName: "Alice Smith",
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(display_name mode) failed: %v", err)
+	}
+	if uDisplay.CN != "Alice Smith" || uDisplay.DisplayName != "Alice Smith" {
+		t.Fatalf("expected CN from DisplayName, got %+v", uDisplay)
+	}
+
+	// 2. Username mode ("username"): CN defaults to uid while preserving DisplayName.
+	drvUser := newMockOpenLDAPDriver(t, []string{dc.URL()}, config.FailoverModePriority)
+	drvUser.cfg.LDAP.DefaultCN = config.DefaultCNUsername
+
+	uAuto, err := drvUser.CreateUser(ctx, directory.CreateUserInput{
+		Username:    "jdoe",
+		DisplayName: "John Doe",
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(username mode) failed: %v", err)
+	}
+	if uAuto.CN != "jdoe" || uAuto.DisplayName != "John Doe" || uAuto.DN != "uid=jdoe,ou=users,dc=lab,dc=local" {
+		t.Fatalf("expected CN=jdoe with DisplayName=John Doe, got %+v", uAuto)
+	}
+
+	// 3. Explicit CN still overrides default_cn=username.
+	uOverride, err := drvUser.CreateUser(ctx, directory.CreateUserInput{
+		Username:    "mbrown",
+		CN:          "Max Brown Custom",
+		DisplayName: "Max Brown",
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(explicit override) failed: %v", err)
+	}
+	if uOverride.CN != "Max Brown Custom" || uOverride.DisplayName != "Max Brown" {
+		t.Fatalf("expected explicit CN override, got %+v", uOverride)
+	}
+}

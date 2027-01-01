@@ -12,6 +12,7 @@ import (
 
 	"github.com/tkushnir/ldapforge/internal/audit"
 	"github.com/tkushnir/ldapforge/internal/auth"
+	"github.com/tkushnir/ldapforge/internal/config"
 	"github.com/tkushnir/ldapforge/internal/directory"
 )
 
@@ -354,6 +355,11 @@ func (s *Server) buildMeResponse(ctx context.Context, sess *auth.Session, policy
 		}
 	}
 
+	defaultCN := s.cfg.LDAP.DefaultCN
+	if defaultCN == "" {
+		defaultCN = config.DefaultCNDisplayName
+	}
+
 	return map[string]any{
 		"user":         userMap,
 		"policy":       policy,
@@ -365,6 +371,7 @@ func (s *Server) buildMeResponse(ctx context.Context, sess *auth.Session, policy
 			"base_dn":             s.cfg.LDAP.BaseDN,
 			"user_base_dn":        s.cfg.LDAP.UserBaseDN,
 			"group_base_dn":       s.cfg.LDAP.GroupBaseDN,
+			"default_cn":          defaultCN,
 			"archive_ou":          s.cfg.Guardrails.ArchiveOU,
 			"password_min_length": s.cfg.Guardrails.PasswordMinLength,
 			"avatar": map[string]any{

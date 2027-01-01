@@ -97,6 +97,16 @@ export function CreateUserPage() {
     i18n.language,
     t('users.otherMailbox'),
   );
+  const defaultCNMode = me.directory.default_cn === 'username' ? 'username' : 'display_name';
+  const autoCNPreview =
+    defaultCNMode === 'username'
+      ? username.trim()
+      : displayName.trim() || `${givenName} ${sn}`.trim() || username.trim();
+  const cnPlaceholder = autoCNPreview
+    ? t('users.cnAutoPreview', { value: autoCNPreview })
+    : defaultCNMode === 'username'
+      ? t('users.cnPlaceholderUsername')
+      : t('users.cnPlaceholder');
   const allOUs = ouTreeQ.data ? flattenOUs(ouTreeQ.data.tree) : [];
 
   const handleAllocUID = async () => {
@@ -282,7 +292,7 @@ export function CreateUserPage() {
                 <input
                   type="text"
                   required={isReq('cn') || isReq('name')}
-                  placeholder={t('users.cnPlaceholder')}
+                  placeholder={cnPlaceholder}
                   value={cn}
                   onChange={(e) => setCn(e.target.value)}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"

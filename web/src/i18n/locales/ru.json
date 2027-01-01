@@ -86,6 +86,8 @@
     "username": "Логин",
     "cn": "Полное имя (CN)",
     "cnPlaceholder": "Авто из отображаемого имени или логина",
+    "cnPlaceholderUsername": "Авто из логина",
+    "cnAutoPreview": "Авто: {{value}}",
     "displayName": "Отображаемое имя",
     "givenName": "Имя",
     "middleName": "Отчество",

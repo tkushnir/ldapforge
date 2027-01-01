@@ -97,6 +97,8 @@ config:
     bindDN: "CN=svc-ldapforge,CN=Users,DC=corp,DC=local"
     userBaseDN: ""
     groupBaseDN: ""
+    # Strategy for auto-filling CN when omitted during user creation: "display_name" | "username" (sAMAccountName / uid)
+    defaultCN: "display_name"
     upnDomain: ""
     pageSize: 500
     timeout: "10s"

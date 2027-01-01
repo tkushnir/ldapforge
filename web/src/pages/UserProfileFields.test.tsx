@@ -14,6 +14,7 @@ function makeMe(opts: {
   supportsMiddleName?: boolean;
   supportsOtherMailbox?: boolean;
   otherMailboxLabel?: Record<string, string>;
+  defaultCN?: 'display_name' | 'username';
   posixEnabled?: boolean;
 }): MeResponse {
   return {
@@ -68,6 +69,7 @@ function makeMe(opts: {
       base_dn: 'DC=lab,DC=local',
       user_base_dn: 'OU=Employees,DC=lab,DC=local',
       group_base_dn: 'OU=Groups,DC=lab,DC=local',
+      default_cn: opts.defaultCN ?? 'display_name',
       archive_ou: '',
       password_min_length: 12,
       posix: {
@@ -365,5 +367,56 @@ describe('User profile fields (cn/name, middleName, mobile, company, l, telegram
         }),
       );
     });
+  });
+
+  it('previews CN from username when directory.default_cn is username and omits cn unless overridden', async () => {
+    await act(async () => {
+      await i18n.changeLanguage('en');
+    });
+    const user = userEvent.setup();
+    const me = makeMe({ supportsTelegram: false, defaultCN: 'username' });
+    vi.spyOn(api, 'me').mockResolvedValue(me);
+    const createSpy = vi.spyOn(api, 'createUser').mockResolvedValue({ ...sampleUser, cn: 'jdoe', dn: 'CN=jdoe,OU=Employees,DC=lab,DC=local' });
+    vi.spyOn(api, 'getUser').mockResolvedValue({ ...sampleUser, cn: 'jdoe', dn: 'CN=jdoe,OU=Employees,DC=lab,DC=local' });
+
+    renderWithRoute('/users/new', me);
+
+    const cnInput = inputNextToLabel('Full Name (CN)');
+    expect(cnInput.placeholder).toBe('Auto from username');
+
+    const requiredInputs = Array.from(document.querySelectorAll('input[required]')) as HTMLInputElement[];
+    await user.type(requiredInputs[0], 'jdoe');
+    await user.type(requiredInputs[1], 'StrongPass123!');
+    await user.type(inputNextToLabel('Display Name'), 'John Doe');
+
+    expect(cnInput.placeholder).toBe('Auto: jdoe');
+    await user.click(screen.getByRole('button', { name: 'Create' }));
+
+    await waitFor(() => {
+      expect(createSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          username: 'jdoe',
+          display_name: 'John Doe',
+        }),
+      );
+    });
+    expect(createSpy.mock.calls[0][0]).not.toHaveProperty('cn');
+  });
+
+  it('previews CN from display name when directory.default_cn is display_name', async () => {
+    await act(async () => {
+      await i18n.changeLanguage('en');
+    });
+    const user = userEvent.setup();
+    const me = makeMe({ supportsTelegram: false, defaultCN: 'display_name' });
+    vi.spyOn(api, 'me').mockResolvedValue(me);
+
+    renderWithRoute('/users/new', me);
+
+    const cnInput = inputNextToLabel('Full Name (CN)');
+    expect(cnInput.placeholder).toBe('Auto from display name or username');
+
+    await user.type(inputNextToLabel('Display Name'), 'Alice Smith');
+    expect(cnInput.placeholder).toBe('Auto: Alice Smith');
   });
 });

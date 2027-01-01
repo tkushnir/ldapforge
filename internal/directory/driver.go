@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/go-ldap/ldap/v3"
+
+	"github.com/tkushnir/ldapforge/internal/config"
 )
 
 var (
@@ -540,6 +542,26 @@ func ExtractLDAPDiagnostic(err error) string {
 		return ""
 	}
 	return msg
+}
+
+// ResolveDefaultCN computes the effective CN for a newly created user.
+// An explicitly provided CN (or alias Name) always takes precedence; otherwise
+// it applies the configured ldap.default_cn strategy ("username" or "display_name"),
+// falling back to username when displayName is empty.
+func ResolveDefaultCN(defaultCN, cn, name, displayName, username string) string {
+	if v := strings.TrimSpace(cn); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(name); v != "" {
+		return v
+	}
+	if strings.EqualFold(strings.TrimSpace(defaultCN), config.DefaultCNUsername) {
+		return strings.TrimSpace(username)
+	}
+	if v := strings.TrimSpace(displayName); v != "" {
+		return v
+	}
+	return strings.TrimSpace(username)
 }
 
 // FormatAlreadyExistsError wraps ErrAlreadyExists with target DN and clean LDAP server diagnostic context.

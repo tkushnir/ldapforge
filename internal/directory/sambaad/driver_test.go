@@ -1167,3 +1167,49 @@ func TestSambaADProfileFieldsAndTelegramSchema(t *testing.T) {
 		t.Fatalf("expected all profile fields including telegram, got %+v", u2)
 	}
 }
+
+func TestDefaultCNUsernameAndOverride(t *testing.T) {
+	ctx := t.Context()
+	dc := newMockLDAPServer(t)
+
+	// 1. Default mode ("display_name"): CN defaults to DisplayName when omitted.
+	drvDisplay := newMockDriver(t, []string{dc.URL()}, config.FailoverModePriority)
+	uDisplay, err := drvDisplay.CreateUser(ctx, directory.CreateUserInput{
+		Username:    "asmith",
+		DisplayName: "Alice Smith",
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(display_name mode) failed: %v", err)
+	}
+	if uDisplay.CN != "Alice Smith" || uDisplay.DN != "CN=Alice Smith,OU=Users,DC=lab,DC=local" {
+		t.Fatalf("expected CN and DN from DisplayName, got cn=%q dn=%q", uDisplay.CN, uDisplay.DN)
+	}
+
+	// 2. Username mode ("username"): CN defaults to sAMAccountName while preserving DisplayName.
+	drvUser := newMockDriver(t, []string{dc.URL()}, config.FailoverModePriority)
+	drvUser.cfg.LDAP.DefaultCN = config.DefaultCNUsername
+
+	uAuto, err := drvUser.CreateUser(ctx, directory.CreateUserInput{
+		Username:    "jdoe",
+		DisplayName: "John Doe",
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(username mode) failed: %v", err)
+	}
+	if uAuto.CN != "jdoe" || uAuto.DN != "CN=jdoe,OU=Users,DC=lab,DC=local" || uAuto.DisplayName != "John Doe" {
+		t.Fatalf("expected CN=jdoe DN=CN=jdoe,... DisplayName=John Doe, got %+v", uAuto)
+	}
+
+	// 3. Explicit CN still overrides default_cn=username.
+	uOverride, err := drvUser.CreateUser(ctx, directory.CreateUserInput{
+		Username:    "mbrown",
+		CN:          "Max Brown Custom",
+		DisplayName: "Max Brown",
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(explicit override) failed: %v", err)
+	}
+	if uOverride.CN != "Max Brown Custom" || uOverride.DN != "CN=Max Brown Custom,OU=Users,DC=lab,DC=local" {
+		t.Fatalf("expected explicit CN override, got cn=%q dn=%q", uOverride.CN, uOverride.DN)
+	}
+}

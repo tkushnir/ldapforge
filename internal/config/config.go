@@ -25,6 +25,9 @@ const (
 	FailoverModePriority   = "priority"
 	FailoverModeRoundRobin = "round_robin"
 
+	DefaultCNDisplayName = "display_name"
+	DefaultCNUsername    = "username"
+
 	POSIXModeDisabled = "disabled"
 	POSIXModeRFC2307  = "rfc2307"
 )
@@ -81,6 +84,7 @@ type LDAPConfig struct {
 	PageSize           uint32        `yaml:"page_size"`
 	UserBaseDN         string        `yaml:"user_base_dn"`
 	GroupBaseDN        string        `yaml:"group_base_dn"`
+	DefaultCN          string        `yaml:"default_cn"`
 	UserSearchFilter   string        `yaml:"user_search_filter"`
 	UPNDomain          string        `yaml:"upn_domain"`
 	OpenLDAPGroupClass string        `yaml:"openldap_group_class"`
@@ -422,6 +426,7 @@ func defaults() *Config {
 		LDAP: LDAPConfig{
 			Driver:             DriverSambaAD,
 			FailoverMode:       FailoverModePriority,
+			DefaultCN:          DefaultCNDisplayName,
 			Timeout:            10 * time.Second,
 			PageSize:           500,
 			OpenLDAPGroupClass: "groupOfNames",
@@ -513,6 +518,7 @@ func applyEnvOverrides(cfg *Config) error {
 	}
 	setStr(&cfg.LDAP.UserBaseDN, "LDAP_USER_BASE_DN")
 	setStr(&cfg.LDAP.GroupBaseDN, "LDAP_GROUP_BASE_DN")
+	setStr(&cfg.LDAP.DefaultCN, "LDAP_DEFAULT_CN")
 	setStr(&cfg.LDAP.UserSearchFilter, "LDAP_USER_SEARCH_FILTER")
 	setStr(&cfg.LDAP.UPNDomain, "LDAP_UPN_DOMAIN")
 	setStr(&cfg.LDAP.OpenLDAPGroupClass, "OPENLDAP_GROUP_CLASS")
@@ -642,6 +648,16 @@ func (c *Config) Validate() error {
 		c.LDAP.FailoverMode = strings.ToLower(strings.TrimSpace(c.LDAP.FailoverMode))
 	default:
 		errs = append(errs, fmt.Sprintf("ldap.failover_mode must be %q or %q, got %q", FailoverModePriority, FailoverModeRoundRobin, c.LDAP.FailoverMode))
+	}
+
+	if strings.TrimSpace(c.LDAP.DefaultCN) == "" {
+		c.LDAP.DefaultCN = DefaultCNDisplayName
+	}
+	switch strings.ToLower(strings.TrimSpace(c.LDAP.DefaultCN)) {
+	case DefaultCNDisplayName, DefaultCNUsername:
+		c.LDAP.DefaultCN = strings.ToLower(strings.TrimSpace(c.LDAP.DefaultCN))
+	default:
+		errs = append(errs, fmt.Sprintf("ldap.default_cn must be %q or %q, got %q", DefaultCNDisplayName, DefaultCNUsername, c.LDAP.DefaultCN))
 	}
 
 	if len(c.LDAP.URLs) == 0 {

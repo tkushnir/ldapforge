@@ -202,3 +202,29 @@ func TestValidateEmail(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveDefaultCN(t *testing.T) {
+	cases := []struct {
+		name        string
+		defaultCN   string
+		cn          string
+		aliasName   string
+		displayName string
+		username    string
+		want        string
+	}{
+		{"explicit cn wins under display_name", config.DefaultCNDisplayName, "Custom CN", "Alias", "John Doe", "jdoe", "Custom CN"},
+		{"explicit cn wins under username", config.DefaultCNUsername, "  Custom CN  ", "Alias", "John Doe", "jdoe", "Custom CN"},
+		{"explicit alias name wins under username", config.DefaultCNUsername, "", "Alias Name", "John Doe", "jdoe", "Alias Name"},
+		{"default display_name uses displayName", config.DefaultCNDisplayName, "", "", "John Doe", "jdoe", "John Doe"},
+		{"empty strategy defaults to displayName", "", "", "", "John Doe", "jdoe", "John Doe"},
+		{"display_name falls back to username when empty", config.DefaultCNDisplayName, "", "", "   ", "jdoe", "jdoe"},
+		{"username strategy picks username over displayName", config.DefaultCNUsername, "", "", "John Doe", "jdoe", "jdoe"},
+		{"username strategy trims whitespace", "USERNAME", "", "", "John Doe", "  jdoe  ", "jdoe"},
+	}
+	for _, tc := range cases {
+		if got := ResolveDefaultCN(tc.defaultCN, tc.cn, tc.aliasName, tc.displayName, tc.username); got != tc.want {
+			t.Errorf("%s: ResolveDefaultCN = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}

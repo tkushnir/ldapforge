@@ -1074,7 +1074,11 @@ func TestAPIProfileFieldsAndTelegramRBAC(t *testing.T) {
 func TestAPIMeExposesLocalizedOtherMailboxLabel(t *testing.T) {
 	roles := config.DefaultRoles([]string{"LDAPForge-Admins"}, nil, nil, "OU=Users,DC=lab,DC=local", "OU=Groups,DC=lab,DC=local")
 	cfg := &config.Config{
-		LDAP: config.LDAPConfig{Driver: config.DriverSambaAD, BaseDN: "DC=lab,DC=local"},
+		LDAP: config.LDAPConfig{
+			Driver:    config.DriverSambaAD,
+			BaseDN:    "DC=lab,DC=local",
+			DefaultCN: config.DefaultCNUsername,
+		},
 		UI: config.UIConfig{
 			Fields: config.UIFieldsConfig{
 				OtherMailbox: config.FieldDisplayConfig{
@@ -1123,6 +1127,9 @@ func TestAPIMeExposesLocalizedOtherMailboxLabel(t *testing.T) {
 		t.Fatalf("GET /api/v1/me failed: %d", r.StatusCode)
 	}
 	var resp struct {
+		Directory struct {
+			DefaultCN string `json:"default_cn"`
+		} `json:"directory"`
 		UI struct {
 			Fields struct {
 				OtherMailbox struct {
@@ -1134,6 +1141,9 @@ func TestAPIMeExposesLocalizedOtherMailboxLabel(t *testing.T) {
 	_ = json.NewDecoder(r.Body).Decode(&resp)
 	r.Body.Close()
 
+	if resp.Directory.DefaultCN != config.DefaultCNUsername {
+		t.Fatalf("expected directory.default_cn=%q, got %q", config.DefaultCNUsername, resp.Directory.DefaultCN)
+	}
 	lbl := resp.UI.Fields.OtherMailbox.Label
 	if lbl["default"] != "Secondary Email" || lbl["en"] != "Personal Email" || lbl["ru"] != "Личный e-mail" {
 		t.Fatalf("unexpected ui.fields.other_mailbox.label: %+v", lbl)

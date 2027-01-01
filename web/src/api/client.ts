@@ -72,6 +72,7 @@ export interface MeResponse {
     base_dn: string;
     user_base_dn: string;
     group_base_dn: string;
+    default_cn?: 'display_name' | 'username';
     archive_ou: string;
     password_min_length: number;
     avatar?: {

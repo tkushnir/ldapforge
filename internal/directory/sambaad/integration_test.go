@@ -20,7 +20,7 @@ import (
 	_ "github.com/tkushnir/ldapforge/internal/directory/sambaad"
 )
 
-func loadSambaDriver(t *testing.T, url string, allowInsecure bool) directory.DirectoryDriver {
+func loadSambaDriver(t *testing.T, url string, allowInsecure bool, defaultCN string) directory.DirectoryDriver {
 	t.Helper()
 	caPath := os.Getenv("SAMBA_AD_CA_CERT")
 	if caPath == "" {
@@ -44,6 +44,7 @@ func loadSambaDriver(t *testing.T, url string, allowInsecure bool) directory.Dir
 			BindPassword:  "SvcPass123!",
 			UserBaseDN:    "OU=Employees,DC=lab,DC=local",
 			GroupBaseDN:   "OU=Groups,DC=lab,DC=local",
+			DefaultCN:     defaultCN,
 			UPNDomain:     "lab.local",
 			Timeout:       10 * time.Second,
 			PageSize:      500,
@@ -77,7 +78,7 @@ func TestSambaADLiveIntegration(t *testing.T) {
 	if url == "" {
 		url = "ldaps://localhost:1636"
 	}
-	drv := loadSambaDriver(t, url, false)
+	drv := loadSambaDriver(t, url, false, config.DefaultCNDisplayName)
 
 	// 1. Ping over strict LDAPS with custom CA
 	if err := drv.Ping(ctx); err != nil {
@@ -101,7 +102,7 @@ func TestSambaADLiveIntegration(t *testing.T) {
 	if plainURL == "" {
 		plainURL = "ldap://localhost:1389"
 	}
-	plainDrv := loadSambaDriver(t, plainURL, true)
+	plainDrv := loadSambaDriver(t, plainURL, true, config.DefaultCNDisplayName)
 	if err := plainDrv.SetPassword(ctx, "CN=alice,OU=Employees,DC=lab,DC=local", "AnotherStrongPass99!", false); !errors.Is(err, directory.ErrTLSRequired) {
 		t.Fatalf("expected ErrTLSRequired over plain ldap://, got %v", err)
 	}
@@ -485,6 +486,25 @@ func TestSambaADLiveIntegration(t *testing.T) {
 	}
 	if err := drv.DeleteGroup(ctx, "CN=Domain Admins,CN=Users,DC=lab,DC=local"); !errors.Is(err, directory.ErrProtectedObject) {
 		t.Fatalf("expected ErrProtectedObject deleting Domain Admins, got %v", err)
+	}
+
+	// Verify ldap.default_cn=username creates CN=sAMAccountName while preserving displayName.
+	drvUsernameCN := loadSambaDriver(t, url, false, config.DefaultCNUsername)
+	cnAutoUser, err := drvUsernameCN.CreateUser(ctx, directory.CreateUserInput{
+		Username:    "inttestcnuser",
+		DisplayName: "Integration CN User",
+		TargetOU:    renamedDN,
+		Password:    "Str0ng!IntTestPass",
+	})
+	if err != nil {
+		t.Fatalf("CreateUser with default_cn=username failed: %v", err)
+	}
+	if cnAutoUser.CN != "inttestcnuser" || !strings.EqualFold(cnAutoUser.DN, "CN=inttestcnuser,"+renamedDN) || cnAutoUser.DisplayName != "Integration CN User" {
+		_ = drvUsernameCN.DeleteUser(ctx, cnAutoUser.DN)
+		t.Fatalf("expected CN=inttestcnuser and DisplayName=Integration CN User, got %+v", cnAutoUser)
+	}
+	if err := drvUsernameCN.DeleteUser(ctx, cnAutoUser.DN); err != nil {
+		t.Fatalf("DeleteUser(inttestcnuser) cleanup failed: %v", err)
 	}
 
 	// Cleanup user so deferred DeleteOU(renamedDN) succeeds

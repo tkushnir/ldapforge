@@ -646,7 +646,8 @@ func TestAPIMeExposesUPGAndForwardsCreateUserUPG(t *testing.T) {
 	}
 	var me struct {
 		Directory struct {
-			POSIX struct {
+			DefaultCN string `json:"default_cn"`
+			POSIX     struct {
 				UserPrivateGroup bool  `json:"user_private_group"`
 				DefaultGID       int64 `json:"default_gid"`
 			} `json:"posix"`
@@ -654,6 +655,9 @@ func TestAPIMeExposesUPGAndForwardsCreateUserUPG(t *testing.T) {
 	}
 	_ = json.NewDecoder(r.Body).Decode(&me)
 	r.Body.Close()
+	if me.Directory.DefaultCN != config.DefaultCNDisplayName {
+		t.Fatalf("expected /api/v1/me directory.default_cn=%q, got %q", config.DefaultCNDisplayName, me.Directory.DefaultCN)
+	}
 	if !me.Directory.POSIX.UserPrivateGroup || me.Directory.POSIX.DefaultGID != 10000 {
 		t.Fatalf("expected /api/v1/me to expose user_private_group=true and default_gid=10000, got %+v", me.Directory.POSIX)
 	}

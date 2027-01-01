@@ -473,16 +473,7 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 	if err := directory.ValidateEmail(in.OtherMailbox); err != nil {
 		return nil, err
 	}
-	cn := strings.TrimSpace(in.CN)
-	if cn == "" {
-		cn = strings.TrimSpace(in.Name)
-	}
-	if cn == "" {
-		cn = strings.TrimSpace(in.DisplayName)
-	}
-	if cn == "" {
-		cn = username
-	}
+	cn := directory.ResolveDefaultCN(d.cfg.LDAP.DefaultCN, in.CN, in.Name, in.DisplayName, username)
 	targetOU := strings.TrimSpace(in.TargetOU)
 	if targetOU == "" {
 		targetOU = d.cfg.LDAP.UserBaseDN
@@ -605,7 +596,7 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 			addReq.Attribute(attr, []string{v})
 		}
 	}
-	displayName := in.DisplayName
+	displayName := strings.TrimSpace(in.DisplayName)
 	if displayName == "" {
 		displayName = cn
 	}

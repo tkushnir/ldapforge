@@ -30,6 +30,9 @@ func TestLoadFromEnvSuccess(t *testing.T) {
 	if cfg.LDAP.FailoverMode != FailoverModePriority {
 		t.Fatalf("expected default failover_mode %q, got %q", FailoverModePriority, cfg.LDAP.FailoverMode)
 	}
+	if cfg.LDAP.DefaultCN != DefaultCNDisplayName {
+		t.Fatalf("expected default default_cn %q, got %q", DefaultCNDisplayName, cfg.LDAP.DefaultCN)
+	}
 	if cfg.LDAP.UPNDomain != "lab.local" {
 		t.Fatalf("expected derived UPN domain lab.local, got %q", cfg.LDAP.UPNDomain)
 	}
@@ -609,6 +612,96 @@ ui:
 		t.Setenv("UI_OTHER_MAILBOX_LABEL", `{bad json}`)
 		if _, err := Load(p, rolesPath); err == nil || !strings.Contains(err.Error(), "UI_OTHER_MAILBOX_LABEL") {
 			t.Fatalf("expected invalid JSON env error, got %v", err)
+		}
+	})
+}
+
+func TestDefaultCNConfig(t *testing.T) {
+	dir := t.TempDir()
+	rolesPath := filepath.Join(dir, "roles.yaml")
+	rolesYAML := `
+roles:
+  - name: admin
+    display_name: "Admin"
+    match_groups: ["Admins"]
+    ui_mode: tree
+    capabilities:
+      users: [read]
+      groups: [read]
+      ous: [read]
+      rbac: [read]
+    scope:
+      allowed_ous: ["*"]
+      allowed_groups: ["*"]
+    fields:
+      users:
+        visible: ["*"]
+        editable: ["*"]
+`
+	if err := os.WriteFile(rolesPath, []byte(rolesYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	baseYAML := `
+ldap:
+  driver: samba-ad
+  urls: ["ldaps://dc1.lab.local:636"]
+  base_dn: "DC=lab,DC=local"
+  bind_dn: "CN=svc,CN=Users,DC=lab,DC=local"
+  bind_password: "YamlPassword123!"
+`
+	authYAML := `
+auth:
+  session_secret: "0123456789abcdef0123456789abcdef"
+`
+
+	t.Run("YAML username mode", func(t *testing.T) {
+		p := filepath.Join(dir, "cn_user.yaml")
+		body := baseYAML + "  default_cn: \"  USERNAME  \"\n" + authYAML
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(p, rolesPath)
+		if err != nil {
+			t.Fatalf("Load failed: %v", err)
+		}
+		if cfg.LDAP.DefaultCN != DefaultCNUsername {
+			t.Fatalf("expected default_cn %q, got %q", DefaultCNUsername, cfg.LDAP.DefaultCN)
+		}
+	})
+
+	t.Run("YAML display_name mode and env override", func(t *testing.T) {
+		p := filepath.Join(dir, "cn_display.yaml")
+		body := baseYAML + "  default_cn: display_name\n" + authYAML
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(p, rolesPath)
+		if err != nil {
+			t.Fatalf("Load failed: %v", err)
+		}
+		if cfg.LDAP.DefaultCN != DefaultCNDisplayName {
+			t.Fatalf("expected default_cn %q, got %q", DefaultCNDisplayName, cfg.LDAP.DefaultCN)
+		}
+
+		t.Setenv("LDAP_DEFAULT_CN", "username")
+		cfg, err = Load(p, rolesPath)
+		if err != nil {
+			t.Fatalf("Load with LDAP_DEFAULT_CN env failed: %v", err)
+		}
+		if cfg.LDAP.DefaultCN != DefaultCNUsername {
+			t.Fatalf("expected env override default_cn %q, got %q", DefaultCNUsername, cfg.LDAP.DefaultCN)
+		}
+	})
+
+	t.Run("invalid default_cn rejected", func(t *testing.T) {
+		p := filepath.Join(dir, "cn_bad.yaml")
+		body := baseYAML + "  default_cn: email\n" + authYAML
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(p, rolesPath); err == nil || !strings.Contains(err.Error(), "ldap.default_cn") {
+			t.Fatalf("expected ldap.default_cn validation error, got %v", err)
 		}
 	})
 }

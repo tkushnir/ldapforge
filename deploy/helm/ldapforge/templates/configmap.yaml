@@ -32,6 +32,7 @@ data:
       bind_dn: {{ .Values.config.ldap.bindDN | quote }}
       user_base_dn: {{ .Values.config.ldap.userBaseDN | quote }}
       group_base_dn: {{ .Values.config.ldap.groupBaseDN | quote }}
+      default_cn: {{ .Values.config.ldap.defaultCN | default "display_name" | quote }}
       upn_domain: {{ .Values.config.ldap.upnDomain | quote }}
       page_size: {{ .Values.config.ldap.pageSize }}
       timeout: {{ .Values.config.ldap.timeout | quote }}
