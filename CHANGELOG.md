@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2027-01-01
+
+### Added
+- **Configurable Simplified Create User Form & Attribute Auto-Fill (`ui.user_create`):**
+  - Added declarative `ui.user_create` configuration in `config.yaml`, Helm `config.ui.userCreate`, and `UI_USER_CREATE_FILE` / `UI_USER_CREATE_YAML` environment variables (exposed via `GET /api/v1/me` and strictly validated on startup / `--validate-config`).
+  - Supports `mode` (`"standard"` default, `"simplified"`, `"operator_only"`), admin `"Simplified form"` / `"Full form"` toggle (`allow_mode_switch`), single-column (`"single_column"`, one field per row) or two-column layout, configurable section visibility (`avatar`, `target_ou`, `groups`, `account_flags`, `posix: "toggle" | "always" | "hidden"`, `preview`), account defaults (`enabled`, `must_change_password`, `password_never_expires`, `enable_posix`, `login_shell`), custom ordered fields with localized labels/placeholders (`LocalizedString`), `ascii_only` validation, and virtual helper inputs (e.g. `first_name_en`, `last_name_en`).
+  - Added declarative `autofill` template engine (`{{var}}` and pipe filters `lower`, `upper`, `initial`, `trim`, `slug`) supporting chained attribute generation (`username`, `cn`, `displayName`, `mail`, `gecos`, etc.), automatic extra-space collapsing for empty optional fields, live auto-suggested username with manual edit & `Auto` reset button, and a live preview card of computed directory attributes.
+- **Room / Office Attributes (`physicalDeliveryOfficeName` & `roomNumber`):**
+  - Full create, edit, search, and RBAC support for `physicalDeliveryOfficeName` (native in both Samba AD and OpenLDAP) and `roomNumber` (native in OpenLDAP `inetOrgPerson`; runtime schema-probed in Samba AD via `supports_room_number`).
+- **Optional POSIX Toggle & Standalone `gecos`:**
+  - In simplified mode with `sections.posix: "toggle"` (default), POSIX attributes (`uidNumber`, `gidNumber`, `homeDirectory`/`unixHomeDirectory`, `loginShell`, `msSFU30NisDomain`) stay collapsed behind a checkbox and are omitted when unchecked, while standalone `gecos` (if filled/auto-filled) is still validated and persisted on Samba AD (including when `posix.mode: "disabled"`).
+  - Updated POSIX list filters (`?posix=with/without`) and the Users table badge to check full POSIX account attributes (`HasAccount()`) rather than standalone `gecos`.
+- **Documentation:** Added OpenLDAP `roomNumber` → Samba AD `physicalDeliveryOfficeName` migration/usage note and full `ui.user_create` reference in `docs/CONFIGURATION.md`, plus updated `README.md`, `docs/SPEC.md`, Helm `values.yaml`, and `deploy/docker/docker-compose.example.yml`.
+
+### Changed
+- Synced default `Login Shell` on Create User (and placeholder on User Detail) cleanly from YAML configuration (`ui.user_create.defaults.login_shell` / `posix.default_shell`) rather than sticking to hardcoded `/bin/bash`.
+- Improved Russian localization for the user-creation button on Users and Dashboard pages to **"Создать пользователя"**.
+
 ## [0.6.0] - 2027-01-01
 
 ### Added
@@ -109,7 +127,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - English (`EN`) and Russian (`RU`) i18n dictionaries.
 - Multi-stage cross-compiling `Dockerfile` (`gcr.io/distroless/static-debian12:nonroot`, `linux/amd64` + `linux/arm64`), Kubernetes Helm chart (`deploy/helm/ldapforge`), standalone Docker Compose example, deterministic dev/integration test bench (`deploy/dev/`), and Woodpecker CI pipeline (`.woodpecker/build.yaml`).
 
-[Unreleased]: https://github.com/tkushnir/ldapforge/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/tkushnir/ldapforge/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/tkushnir/ldapforge/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/tkushnir/ldapforge/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/tkushnir/ldapforge/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/tkushnir/ldapforge/compare/v0.4.0...v0.4.1

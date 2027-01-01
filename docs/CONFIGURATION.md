@@ -256,6 +256,14 @@ Key behaviors:
 - **Room / office attributes:** Both `physicalDeliveryOfficeName` (built into `organizationalPerson` in Samba AD and OpenLDAP) and `roomNumber` (built into OpenLDAP `inetOrgPerson`; discovered dynamically via LDAP schema probing in Samba AD) are supported across user creation, profile editing, search, and RBAC.
 - **POSIX toggle & standalone `gecos`:** When `sections.posix: "toggle"` is unchecked (default `defaults.enable_posix: false`), `uidNumber`, `gidNumber`, `homeDirectory`/`unixHomeDirectory`, `loginShell`, and `msSFU30NisDomain` are not written; on Samba AD, standalone `gecos` (if filled via `autofill.gecos` or user input) is still validated as 7-bit ASCII and persisted independently (even when `posix.mode: "disabled"`).
 
+#### Room / Office Attribute Note (OpenLDAP `roomNumber` → Samba AD `physicalDeliveryOfficeName`)
+
+When migrating users from **OpenLDAP** (`inetOrgPerson`) to **Samba AD** (`user`), map OpenLDAP's `roomNumber` attribute to Samba AD's **`physicalDeliveryOfficeName`**:
+
+- **Why `physicalDeliveryOfficeName` in Samba AD:** Although `roomNumber` (`OID 0.9.2342.19200300.100.1.6`) exists in Active Directory's base schema, it is attached only to the structural `inetOrgPerson` class — not to standard `user` objects (`objectClass: top, person, organizationalPerson, user`). Writing `roomNumber` to a standard AD `user` fails with `Object Class Violation` unless you irreversibly extend the AD schema. By contrast, **`physicalDeliveryOfficeName`** (`OID 2.5.4.19`) is inherited from `organizationalPerson` and is natively available on every user in **both** Samba AD (the standard **Office** field in ADUC / RSAT / PowerShell) and OpenLDAP.
+- **Migration caveats:** OpenLDAP `roomNumber` is multi-valued, whereas Samba AD `physicalDeliveryOfficeName` is single-valued (maximum 128 characters). If an OpenLDAP entry contains multiple `roomNumber` values, join them into a single string (e.g. `"402, 405"`); if both `physicalDeliveryOfficeName` and `roomNumber` were populated in OpenLDAP, combine them or decide precedence during migration.
+- **Usage in LDAPForge:** On Samba AD, configure `key: physicalDeliveryOfficeName` with a custom label (e.g. `{ en: "Room Number", ru: "Номер комнаты" }`) in `ui.user_create.fields`. If your Samba AD schema *is* extended to allow `roomNumber` on `user` (directly or via an `AUXILIARY` class), LDAPForge automatically detects it at runtime (`supports_room_number: true`) and enables `roomNumber` in both the creation form and the User Detail card.
+
 ## OIDC Integration
 
 ### Authentik
