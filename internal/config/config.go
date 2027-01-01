@@ -125,7 +125,8 @@ type AvatarConfig struct {
 
 // UIConfig holds presentation customization for the web UI.
 type UIConfig struct {
-	Fields UIFieldsConfig `yaml:"fields"`
+	Fields     UIFieldsConfig   `yaml:"fields"`
+	UserCreate UserCreateConfig `yaml:"user_create"`
 }
 
 // UIFieldsConfig holds per-attribute UI presentation overrides.
@@ -569,6 +570,23 @@ func applyEnvOverrides(cfg *Config) error {
 			return fmt.Errorf("invalid UI_OTHER_MAILBOX_LABEL: %w", err)
 		}
 	}
+	if p := strings.TrimSpace(os.Getenv("UI_USER_CREATE_FILE")); p != "" {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return fmt.Errorf("read UI_USER_CREATE_FILE %q: %w", p, err)
+		}
+		uc, err := ParseUserCreateYAML(raw)
+		if err != nil {
+			return fmt.Errorf("UI_USER_CREATE_FILE %q: %w", p, err)
+		}
+		cfg.UI.UserCreate = uc
+	} else if inline := strings.TrimSpace(os.Getenv("UI_USER_CREATE_YAML")); inline != "" {
+		uc, err := ParseUserCreateYAML([]byte(inline))
+		if err != nil {
+			return fmt.Errorf("UI_USER_CREATE_YAML: %w", err)
+		}
+		cfg.UI.UserCreate = uc
+	}
 
 	setCSV(&cfg.Guardrails.ProtectedObjects, "PROTECTED_OBJECTS")
 	setStr(&cfg.Guardrails.ArchiveOU, "ARCHIVE_OU")
@@ -739,6 +757,9 @@ func (c *Config) Validate() error {
 	// UI customization
 	if err := c.UI.Fields.OtherMailbox.Label.Validate(); err != nil {
 		errs = append(errs, "ui.fields.other_mailbox.label: "+err.Error())
+	}
+	if err := c.UI.UserCreate.Validate(); err != nil {
+		errs = append(errs, "ui.user_create: "+err.Error())
 	}
 
 	// Auth

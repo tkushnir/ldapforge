@@ -488,20 +488,28 @@ func TestSambaADLiveIntegration(t *testing.T) {
 		t.Fatalf("expected ErrProtectedObject deleting Domain Admins, got %v", err)
 	}
 
-	// Verify ldap.default_cn=username creates CN=sAMAccountName while preserving displayName.
+	// Verify ldap.default_cn=username creates CN=sAMAccountName while preserving displayName,
+	// physicalDeliveryOfficeName, and standalone gecos without POSIX UID/GID allocation.
 	drvUsernameCN := loadSambaDriver(t, url, false, config.DefaultCNUsername)
 	cnAutoUser, err := drvUsernameCN.CreateUser(ctx, directory.CreateUserInput{
-		Username:    "inttestcnuser",
-		DisplayName: "Integration CN User",
-		TargetOU:    renamedDN,
-		Password:    "Str0ng!IntTestPass",
+		Username:          "inttestcnuser",
+		DisplayName:       "Integration CN User",
+		Office:            "Room 402",
+		TargetOU:          renamedDN,
+		Password:          "Str0ng!IntTestPass",
+		AutoAllocatePOSIX: false,
+		POSIX:             &directory.POSIXUser{Gecos: "Integration CN Gecos"},
 	})
 	if err != nil {
 		t.Fatalf("CreateUser with default_cn=username failed: %v", err)
 	}
-	if cnAutoUser.CN != "inttestcnuser" || !strings.EqualFold(cnAutoUser.DN, "CN=inttestcnuser,"+renamedDN) || cnAutoUser.DisplayName != "Integration CN User" {
+	if cnAutoUser.CN != "inttestcnuser" || !strings.EqualFold(cnAutoUser.DN, "CN=inttestcnuser,"+renamedDN) || cnAutoUser.DisplayName != "Integration CN User" || cnAutoUser.Office != "Room 402" {
 		_ = drvUsernameCN.DeleteUser(ctx, cnAutoUser.DN)
-		t.Fatalf("expected CN=inttestcnuser and DisplayName=Integration CN User, got %+v", cnAutoUser)
+		t.Fatalf("expected CN=inttestcnuser, DisplayName=Integration CN User, Office=Room 402, got %+v", cnAutoUser)
+	}
+	if cnAutoUser.POSIX == nil || cnAutoUser.POSIX.Gecos != "Integration CN Gecos" || cnAutoUser.POSIX.HasAccount() {
+		_ = drvUsernameCN.DeleteUser(ctx, cnAutoUser.DN)
+		t.Fatalf("expected standalone gecos without POSIX UID/GID, got %+v", cnAutoUser.POSIX)
 	}
 	if err := drvUsernameCN.DeleteUser(ctx, cnAutoUser.DN); err != nil {
 		t.Fatalf("DeleteUser(inttestcnuser) cleanup failed: %v", err)

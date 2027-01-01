@@ -75,6 +75,7 @@ func (d *Driver) Capabilities() directory.Capabilities {
 		SupportsTelegram:     d.telegramSchema.Get().Supported,
 		SupportsMiddleName:   d.middleNameSchema.Get().Supported,
 		SupportsOtherMailbox: d.otherMailboxSchema.Get().Supported,
+		SupportsRoomNumber:   true,
 	}
 }
 
@@ -258,7 +259,7 @@ func (d *Driver) findUserGroups(c *directory.Conn, userDN, uid string) []directo
 func (d *Driver) userAttrs(schemas optionalUserSchemas) []string {
 	attrs := []string{
 		"dn", "uid", "cn", "displayName", "givenName", "sn", "mail",
-		"telephoneNumber", "mobile", "title", "departmentNumber", "o", "l", "description",
+		"telephoneNumber", "mobile", "title", "departmentNumber", "physicalDeliveryOfficeName", "roomNumber", "o", "l", "description",
 		"pwdAccountLockedTime", "shadowExpire",
 	}
 	if schemas.middleName.Supported {
@@ -327,8 +328,8 @@ func (d *Driver) ListUsers(ctx context.Context, q directory.UserQuery) (*directo
 			}
 			extraClauses.WriteString("(" + attr + "=*" + esc + "*)")
 		}
-		filter += fmt.Sprintf("(|(uid=*%s*)(cn=*%s*)(displayName=*%s*)(mail=*%s*)(givenName=*%s*)(sn=*%s*)(mobile=*%s*)(departmentNumber=*%s*)(o=*%s*)(l=*%s*)(title=*%s*)%s)",
-			esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, extraClauses.String())
+		filter += fmt.Sprintf("(|(uid=*%s*)(cn=*%s*)(displayName=*%s*)(mail=*%s*)(givenName=*%s*)(sn=*%s*)(mobile=*%s*)(departmentNumber=*%s*)(physicalDeliveryOfficeName=*%s*)(roomNumber=*%s*)(o=*%s*)(l=*%s*)(title=*%s*)%s)",
+			esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, extraClauses.String())
 	}
 	filter += ")"
 
@@ -360,11 +361,11 @@ func (d *Driver) ListUsers(ctx context.Context, q directory.UserQuery) (*directo
 		}
 		switch strings.ToLower(q.POSIX) {
 		case "with":
-			if u.POSIX == nil {
+			if !u.POSIX.HasAccount() {
 				continue
 			}
 		case "without":
-			if u.POSIX != nil {
+			if u.POSIX.HasAccount() {
 				continue
 			}
 		}
@@ -481,8 +482,16 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 	objectClasses := []string{"top", "person", "organizationalPerson", "inetOrgPerson"}
 	var posixUID, posixGID *int64
 	var homeDir, loginShell, gecos string
+	if in.POSIX != nil {
+		gecos = strings.TrimSpace(in.POSIX.Gecos)
+		if gecos != "" {
+			if err := directory.ValidateGecos(gecos); err != nil {
+				return nil, err
+			}
+		}
+	}
 
-	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 {
+	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 && (in.AutoAllocatePOSIX || in.POSIX.HasAccount()) {
 		wantUPG := d.cfg.POSIX.UserPrivateGroup
 		if in.UserPrivateGroup != nil {
 			wantUPG = *in.UserPrivateGroup
@@ -492,12 +501,6 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 			posixGID = in.POSIX.GIDNumber
 			homeDir = strings.TrimSpace(in.POSIX.HomeDirectory)
 			loginShell = strings.TrimSpace(in.POSIX.LoginShell)
-			gecos = strings.TrimSpace(in.POSIX.Gecos)
-			if gecos != "" {
-				if err := directory.ValidateGecos(gecos); err != nil {
-					return nil, err
-				}
-			}
 		}
 		useUPG := wantUPG && posixGID == nil
 		if posixUID == nil && (in.AutoAllocatePOSIX || d.cfg.POSIX.AutoAllocate) {
@@ -621,6 +624,8 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 	addOpt("mobile", in.Mobile)
 	addOpt("title", in.Title)
 	addOpt("departmentNumber", in.Department)
+	addOpt("physicalDeliveryOfficeName", in.Office)
+	addOpt("roomNumber", in.RoomNumber)
 	addOpt("o", in.Company)
 	addOpt("l", in.Locality)
 	addOpt("description", in.Description)
@@ -715,6 +720,8 @@ func (d *Driver) UpdateUser(ctx context.Context, dn string, in directory.UpdateU
 	apply("mobile", in.Mobile)
 	apply("title", in.Title)
 	apply("departmentNumber", in.Department)
+	apply("physicalDeliveryOfficeName", in.Office)
+	apply("roomNumber", in.RoomNumber)
 	apply("o", in.Company)
 	apply("l", in.Locality)
 	apply("description", in.Description)
@@ -1575,6 +1582,8 @@ func (d *Driver) entryToUser(e *ldap.Entry, groups []directory.GroupRef) directo
 		Mobile:          e.GetAttributeValue("mobile"),
 		Title:           e.GetAttributeValue("title"),
 		Department:      e.GetAttributeValue("departmentNumber"),
+		Office:          e.GetAttributeValue("physicalDeliveryOfficeName"),
+		RoomNumber:      e.GetAttributeValue("roomNumber"),
 		Company:         e.GetAttributeValue("o"),
 		Locality:        e.GetAttributeValue("l"),
 		Telegram:        e.GetAttributeValue(directory.TelegramAttribute),

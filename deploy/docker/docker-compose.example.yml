@@ -51,6 +51,8 @@ services:
       ARCHIVE_OU: "OU=Disabled,DC=corp,DC=local"
       # Optional custom UI label for otherMailbox (plain string or JSON locale map)
       # UI_OTHER_MAILBOX_LABEL: '{"en":"Personal Email","ru":"Личный e-mail"}'
+      # Optional simplified Create User form + autofill YAML (file path or inline YAML)
+      # UI_USER_CREATE_FILE: "/etc/ldapforge/user-create.yaml"
       # Prometheus metrics are opt-in and disabled by default
       METRICS_ENABLED: "false"
     volumes:

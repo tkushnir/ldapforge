@@ -75,6 +75,8 @@ export function UserDetailPage() {
   const [mobile, setMobile] = useState('');
   const [title, setTitle] = useState('');
   const [department, setDepartment] = useState('');
+  const [office, setOffice] = useState('');
+  const [roomNumber, setRoomNumber] = useState('');
   const [company, setCompany] = useState('');
   const [locality, setLocality] = useState('');
   const [telegram, setTelegram] = useState('');
@@ -119,6 +121,8 @@ export function UserDetailPage() {
     setMobile(u.mobile || '');
     setTitle(u.title || '');
     setDepartment(u.department || '');
+    setOffice(u.physical_delivery_office_name || '');
+    setRoomNumber(u.room_number || '');
     setCompany(u.company || '');
     setLocality(u.l || '');
     setTelegram(u.telegram || '');
@@ -245,12 +249,19 @@ export function UserDetailPage() {
     if (isEditable('mobile')) payload.mobile = mobile;
     if (isEditable('title')) payload.title = title;
     if (isEditable('department')) payload.department = department;
+    if (isEditable('physicalDeliveryOfficeName') || isEditable('office')) {
+      payload.physical_delivery_office_name = office;
+    }
+    if (me.capabilities.supports_room_number && isEditable('roomNumber')) {
+      payload.room_number = roomNumber;
+    }
     if (isEditable('company')) payload.company = company;
     if (isEditable('l') || isEditable('locality')) payload.l = locality;
     if (me.capabilities.supports_telegram && isEditable('telegram')) payload.telegram = telegram;
     if (isEditable('description')) payload.description = description;
     const canEditPOSIX = isEditable('posix') || isEditable('uidNumber');
     const canEditGecos = canEditPOSIX || isEditable('gecos');
+    const supportsStandaloneGecos = me.capabilities.driver_name === 'samba-ad' || Boolean(u.posix?.gecos);
     if (me.capabilities.posix_enabled && canEditGecos) {
       const trimmedGecos = gecos.trim();
       const hadGecos = Boolean(u.posix?.gecos);
@@ -263,6 +274,12 @@ export function UserDetailPage() {
           ...(trimmedGecos ? { gecos: trimmedGecos } : hadGecos ? { clear_gecos: true } : {}),
         };
       } else if (trimmedGecos || hadGecos) {
+        payload.posix = trimmedGecos ? { gecos: trimmedGecos } : { clear_gecos: true };
+      }
+    } else if (!me.capabilities.posix_enabled && supportsStandaloneGecos && canEditGecos) {
+      const trimmedGecos = gecos.trim();
+      const hadGecos = Boolean(u.posix?.gecos);
+      if (trimmedGecos || hadGecos) {
         payload.posix = trimmedGecos ? { gecos: trimmedGecos } : { clear_gecos: true };
       }
     }
@@ -592,6 +609,30 @@ export function UserDetailPage() {
                   />
                 </div>
               )}
+              {(isVisible('physicalDeliveryOfficeName') || isVisible('office')) && (
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700">{t('users.office')}</label>
+                  <input
+                    type="text"
+                    disabled={!isEditable('physicalDeliveryOfficeName') && !isEditable('office')}
+                    value={office}
+                    onChange={(e) => setOffice(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-50 disabled:text-slate-500"
+                  />
+                </div>
+              )}
+              {(me.capabilities.supports_room_number || Boolean(u.room_number)) && isVisible('roomNumber') && (
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700">{t('users.roomNumber')}</label>
+                  <input
+                    type="text"
+                    disabled={!me.capabilities.supports_room_number || !isEditable('roomNumber')}
+                    value={roomNumber}
+                    onChange={(e) => setRoomNumber(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-50 disabled:text-slate-500"
+                  />
+                </div>
+              )}
               {isVisible('company') && (
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-700">{t('users.company')}</label>
@@ -718,6 +759,7 @@ export function UserDetailPage() {
                     <input
                       type="text"
                       disabled={!isEditable('posix') && !isEditable('uidNumber')}
+                      placeholder={me.directory.posix.default_shell || '/bin/bash'}
                       value={loginShell}
                       onChange={(e) => setLoginShell(e.target.value)}
                       className="w-full rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-sm disabled:bg-slate-50"
@@ -738,6 +780,23 @@ export function UserDetailPage() {
                 </div>
               </div>
             )}
+
+            {!me.capabilities.posix_enabled &&
+              (me.capabilities.driver_name === 'samba-ad' || Boolean(u.posix?.gecos)) &&
+              (isVisible('gecos') || isVisible('posix')) && (
+                <div className="border-t border-slate-100 pt-4">
+                  <label className="mb-1 block text-xs font-medium text-slate-700">{t('users.gecos')}</label>
+                  <input
+                    type="text"
+                    disabled={!isEditable('posix') && !isEditable('uidNumber') && !isEditable('gecos')}
+                    value={gecos}
+                    onChange={(e) => setGecos(e.target.value)}
+                    placeholder={t('users.gecosPlaceholder')}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm disabled:bg-slate-50 disabled:text-slate-500"
+                  />
+                  <p className="mt-1 text-[11px] text-slate-500">{t('users.gecosHint')}</p>
+                </div>
+              )}
 
             {canUpdate && (
               <div className="flex justify-end pt-2">

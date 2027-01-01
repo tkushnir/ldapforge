@@ -129,6 +129,64 @@ config:
         # Accepts either a plain string ("Personal Email") or a locale map ({ en: "Personal Email", ru: "Личный e-mail" }).
         # Leave null/empty to use built-in i18n defaults.
         label: null
+    # Optional simplified user-creation form & declarative attribute auto-fill configuration.
+    # Leave null to use the classic full Create User form. Uses the exact config.yaml `ui.user_create` schema (snake_case).
+    # Example:
+    # userCreate:
+    #   mode: "simplified" # standard | simplified | operator_only
+    #   allow_mode_switch: true
+    #   layout: "single_column" # single_column | two_column
+    #   sections:
+    #     avatar: true
+    #     target_ou: false
+    #     groups: true
+    #     account_flags: false
+    #     posix: "toggle" # toggle | always | hidden
+    #     preview: true
+    #   defaults:
+    #     enabled: true
+    #     must_change_password: true
+    #     password_never_expires: false
+    #     enable_posix: false
+    #     login_shell: "/bin/bash"
+    #   fields:
+    #     - key: givenName
+    #       label: { en: "First Name (RU)", ru: "Имя (по-русски)" }
+    #       required: true
+    #     - key: middleName
+    #       label: { en: "Middle Name (RU)", ru: "Отчество (по-русски)" }
+    #     - key: sn
+    #       label: { en: "Last Name (RU)", ru: "Фамилия (по-русски)" }
+    #       required: true
+    #     - key: first_name_en
+    #       label: { en: "First Name (EN)", ru: "Имя (по-английски)" }
+    #       required: true
+    #       ascii_only: true
+    #     - key: last_name_en
+    #       label: { en: "Last Name (EN)", ru: "Фамилия (по-английски)" }
+    #       required: true
+    #       ascii_only: true
+    #     - key: username
+    #       label: { en: "Username", ru: "Имя пользователя" }
+    #       required: true
+    #       ascii_only: true
+    #     - key: department
+    #       label: { en: "Department", ru: "Название подразделения" }
+    #     - key: physicalDeliveryOfficeName # or roomNumber
+    #       label: { en: "Room Number", ru: "Номер комнаты" }
+    #     - key: telephoneNumber
+    #       label: { en: "Work Phone", ru: "Рабочий телефон" }
+    #     - key: mobile
+    #       label: { en: "Mobile Phone", ru: "Мобильный телефон" }
+    #     - key: otherMailbox
+    #       label: { en: "Secondary E-mail", ru: "Дополнительный E-mail" }
+    #   autofill:
+    #     username: "{{first_name_en | initial | lower}}.{{last_name_en | lower}}"
+    #     cn: "{{username}}"
+    #     displayName: "{{sn}} {{givenName}} {{middleName}}"
+    #     mail: "{{username}}@corp.local"
+    #     gecos: "{{first_name_en}} {{last_name_en}}"
+    userCreate: null
   guardrails:
     archiveOU: ""
     passwordMinLength: 14

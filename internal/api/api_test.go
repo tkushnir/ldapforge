@@ -46,6 +46,7 @@ func (m *mockDriver) Capabilities() directory.Capabilities {
 		SupportsTelegram:     m.supportsTelegram,
 		SupportsMiddleName:   true,
 		SupportsOtherMailbox: true,
+		SupportsRoomNumber:   true,
 		GroupKinds:           []string{"ad_group"},
 	}
 }
@@ -116,6 +117,9 @@ func (m *mockDriver) CreateUser(_ context.Context, in directory.CreateUserInput)
 		Email:        in.Email,
 		OtherMailbox: in.OtherMailbox,
 		Mobile:       in.Mobile,
+		Department:   in.Department,
+		Office:       in.Office,
+		RoomNumber:   in.RoomNumber,
 		Company:      in.Company,
 		Locality:     in.Locality,
 		Telegram:     in.Telegram,
@@ -142,6 +146,15 @@ func (m *mockDriver) UpdateUser(_ context.Context, dn string, in directory.Updat
 	}
 	if in.Mobile != nil {
 		u.Mobile = *in.Mobile
+	}
+	if in.Department != nil {
+		u.Department = *in.Department
+	}
+	if in.Office != nil {
+		u.Office = *in.Office
+	}
+	if in.RoomNumber != nil {
+		u.RoomNumber = *in.RoomNumber
 	}
 	if in.Company != nil {
 		u.Company = *in.Company

@@ -133,8 +133,8 @@ func TestOpenLDAPLiveIntegration(t *testing.T) {
 	}
 
 	// User CRUD with RFC 3062 password modify over StartTLS + auto POSIX UID
-	if drv.Capabilities().SupportsTelegram || drv.Capabilities().SupportsMiddleName || drv.Capabilities().SupportsOtherMailbox {
-		t.Fatalf("expected stock OpenLDAP schema SupportsTelegram=false, SupportsMiddleName=false, SupportsOtherMailbox=false, got %+v", drv.Capabilities())
+	if drv.Capabilities().SupportsTelegram || drv.Capabilities().SupportsMiddleName || drv.Capabilities().SupportsOtherMailbox || !drv.Capabilities().SupportsRoomNumber {
+		t.Fatalf("unexpected stock OpenLDAP schema capabilities: %+v", drv.Capabilities())
 	}
 	u, err := drv.CreateUser(ctx, directory.CreateUserInput{
 		Username:          "oltestuser",
@@ -144,6 +144,8 @@ func TestOpenLDAPLiveIntegration(t *testing.T) {
 		Surname:           "Tester",
 		Email:             "oltest@lab.local",
 		Mobile:            "+49-170-1112233",
+		Office:            "HQ-East",
+		RoomNumber:        "204",
 		Company:           "OpenLab GmbH",
 		Locality:          "Berlin",
 		TargetOU:          renamedOU,
@@ -156,21 +158,25 @@ func TestOpenLDAPLiveIntegration(t *testing.T) {
 	}
 	defer func() { _ = drv.DeleteUser(ctx, u.DN) }()
 
-	if u.CN != "OpenLDAP Tester CN" || u.Mobile != "+49-170-1112233" || u.Company != "OpenLab GmbH" || u.Locality != "Berlin" || u.POSIX == nil || u.POSIX.Gecos != "OpenLDAP Tester" {
-		t.Fatalf("expected cn/mobile/company/l/gecos persisted on OpenLDAP user, got %+v", u)
+	if u.CN != "OpenLDAP Tester CN" || u.Mobile != "+49-170-1112233" || u.Office != "HQ-East" || u.RoomNumber != "204" || u.Company != "OpenLab GmbH" || u.Locality != "Berlin" || u.POSIX == nil || u.POSIX.Gecos != "OpenLDAP Tester" {
+		t.Fatalf("expected cn/mobile/office/roomNumber/company/l/gecos persisted on OpenLDAP user, got %+v", u)
 	}
 	updCN := "OpenLDAP Tester Updated"
 	updMobile := "+49-170-4445566"
+	updOffice := "HQ-West"
+	updRoom := "305"
 	updCompany := "OpenLab AG"
 	updLocality := "Munich"
 	if upd, err := drv.UpdateUser(ctx, u.DN, directory.UpdateUserInput{
-		CN:       &updCN,
-		Mobile:   &updMobile,
-		Company:  &updCompany,
-		Locality: &updLocality,
-		POSIX:    &directory.POSIXUser{ClearGecos: true},
-	}); err != nil || upd.CN != updCN || upd.Mobile != updMobile || upd.Company != updCompany || upd.Locality != updLocality || upd.POSIX == nil || upd.POSIX.Gecos != "" {
-		t.Fatalf("UpdateUser cn/mobile/company/l/clear_gecos failed: u=%+v err=%v", upd, err)
+		CN:         &updCN,
+		Mobile:     &updMobile,
+		Office:     &updOffice,
+		RoomNumber: &updRoom,
+		Company:    &updCompany,
+		Locality:   &updLocality,
+		POSIX:      &directory.POSIXUser{ClearGecos: true},
+	}); err != nil || upd.CN != updCN || upd.Mobile != updMobile || upd.Office != updOffice || upd.RoomNumber != updRoom || upd.Company != updCompany || upd.Locality != updLocality || upd.POSIX == nil || upd.POSIX.Gecos != "" {
+		t.Fatalf("UpdateUser cn/mobile/office/roomNumber/company/l/clear_gecos failed: u=%+v err=%v", upd, err)
 	}
 	unsupportedTg := "@no_schema"
 	if _, err := drv.UpdateUser(ctx, u.DN, directory.UpdateUserInput{Telegram: &unsupportedTg}); !errors.Is(err, directory.ErrUnsupported) {

@@ -102,7 +102,7 @@ func (s *mockLDAPServer) handleConn(conn net.Conn) {
 		case 0x68: // AddRequest
 			s.handleAdd(conn, msgID, opBody)
 		case 0x66: // ModifyRequest
-			_, _ = conn.Write(encodeLDAPResult(msgID, 0x67, 0, ""))
+			s.handleModify(conn, msgID, opBody)
 		case 0x4a: // DelRequest (APPLICATION 10, primitive)
 			dnKey := strings.ToLower(string(opBody))
 			s.mu.Lock()
@@ -135,6 +135,80 @@ func (s *mockLDAPServer) handleConn(conn net.Conn) {
 			_, _ = conn.Write(encodeLDAPResult(msgID, 0x65, 0, ""))
 		}
 	}
+}
+
+func (s *mockLDAPServer) handleModify(conn net.Conn, msgID int, opBody []byte) {
+	r := bytes.NewReader(opBody)
+	_, dnBytes, err := readTLV(r)
+	if err != nil {
+		_, _ = conn.Write(encodeLDAPResult(msgID, 0x67, 2, "bad modify"))
+		return
+	}
+	dnKey := strings.ToLower(string(dnBytes))
+	_, changesBody, err := readTLV(r)
+	if err != nil {
+		_, _ = conn.Write(encodeLDAPResult(msgID, 0x67, 2, "bad changes"))
+		return
+	}
+
+	s.mu.Lock()
+	entry, ok := s.entries[dnKey]
+	if !ok {
+		s.mu.Unlock()
+		_, _ = conn.Write(encodeLDAPResult(msgID, 0x67, 0, ""))
+		return
+	}
+	cr := bytes.NewReader(changesBody)
+	for cr.Len() > 0 {
+		_, chBody, err := readTLV(cr)
+		if err != nil {
+			break
+		}
+		mr := bytes.NewReader(chBody)
+		_, opEnumBytes, err := readTLV(mr)
+		if err != nil {
+			break
+		}
+		op := decodeBERInt(opEnumBytes) // 0=add, 1=delete, 2=replace
+		_, partialBody, err := readTLV(mr)
+		if err != nil {
+			break
+		}
+		pr := bytes.NewReader(partialBody)
+		_, attrNameBytes, err := readTLV(pr)
+		if err != nil {
+			break
+		}
+		_, valSetBody, err := readTLV(pr)
+		if err != nil {
+			break
+		}
+		attrName := string(attrNameBytes)
+		var vals []string
+		vr := bytes.NewReader(valSetBody)
+		for vr.Len() > 0 {
+			_, vb, err := readTLV(vr)
+			if err != nil {
+				break
+			}
+			vals = append(vals, string(vb))
+		}
+		switch op {
+		case 0: // add
+			entry.Attrs[attrName] = append(entry.Attrs[attrName], vals...)
+		case 1: // delete
+			delete(entry.Attrs, attrName)
+		case 2: // replace
+			if len(vals) == 0 {
+				delete(entry.Attrs, attrName)
+			} else {
+				entry.Attrs[attrName] = vals
+			}
+		}
+	}
+	s.entries[dnKey] = entry
+	s.mu.Unlock()
+	_, _ = conn.Write(encodeLDAPResult(msgID, 0x67, 0, ""))
 }
 
 func (s *mockLDAPServer) handleAdd(conn net.Conn, msgID int, opBody []byte) {
@@ -1211,5 +1285,131 @@ func TestDefaultCNUsernameAndOverride(t *testing.T) {
 	}
 	if uOverride.CN != "Max Brown Custom" || uOverride.DN != "CN=Max Brown Custom,OU=Users,DC=lab,DC=local" {
 		t.Fatalf("expected explicit CN override, got cn=%q dn=%q", uOverride.CN, uOverride.DN)
+	}
+}
+
+func TestOfficeRoomNumberAndStandaloneGecos(t *testing.T) {
+	ctx := t.Context()
+	dc := newMockLDAPServer(t)
+
+	// 1. Stock AD schema: physicalDeliveryOfficeName built-in, roomNumber absent, standalone gecos without POSIX UID/GID.
+	drv := newMockDriver(t, []string{dc.URL()}, config.FailoverModePriority)
+	drv.RefreshSchema(ctx)
+	if drv.Capabilities().SupportsRoomNumber {
+		t.Fatal("expected SupportsRoomNumber=false on stock AD user schema")
+	}
+
+	uGecosOnly, err := drv.CreateUser(ctx, directory.CreateUserInput{
+		Username:          "gecosonly",
+		DisplayName:       "Иван Иванов",
+		Office:            "Room 402",
+		AutoAllocatePOSIX: false,
+		POSIX:             &directory.POSIXUser{Gecos: "Ivan Ivanov"},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(gecos-only without POSIX) failed: %v", err)
+	}
+	if uGecosOnly.Office != "Room 402" {
+		t.Fatalf("expected Office='Room 402', got %q", uGecosOnly.Office)
+	}
+	if uGecosOnly.POSIX == nil || uGecosOnly.POSIX.Gecos != "Ivan Ivanov" {
+		t.Fatalf("expected standalone gecos persisted, got %+v", uGecosOnly.POSIX)
+	}
+	if uGecosOnly.POSIX.HasAccount() || uGecosOnly.POSIX.UIDNumber != nil || uGecosOnly.POSIX.GIDNumber != nil || uGecosOnly.POSIX.HomeDirectory != "" || uGecosOnly.POSIX.LoginShell != "" || uGecosOnly.POSIX.NISDomain != "" {
+		t.Fatalf("expected no POSIX UID/GID/home/shell/nisDomain when AutoAllocatePOSIX=false, got %+v", uGecosOnly.POSIX)
+	}
+
+	// ListUsers POSIX filters treat gecos-only users as "without" POSIX account.
+	dc.mu.Lock()
+	if e, ok := dc.entries[strings.ToLower(uGecosOnly.DN)]; ok {
+		e.Attrs["objectCategory"] = []string{"person"}
+		dc.entries[strings.ToLower(uGecosOnly.DN)] = e
+	}
+	dc.mu.Unlock()
+	withRes, err := drv.ListUsers(ctx, directory.UserQuery{POSIX: "with", All: true})
+	if err != nil || withRes.Total != 0 {
+		t.Fatalf("expected 0 users with POSIX account, got %+v (err=%v)", withRes, err)
+	}
+	withoutRes, err := drv.ListUsers(ctx, directory.UserQuery{POSIX: "without", Search: "Room 402", All: true})
+	if err != nil || withoutRes.Total != 1 || withoutRes.Items[0].Office != "Room 402" {
+		t.Fatalf("expected search by physicalDeliveryOfficeName under POSIX=without, got %+v (err=%v)", withoutRes, err)
+	}
+
+	// Writing roomNumber when absent from schema returns ErrUnsupported.
+	if _, err := drv.CreateUser(ctx, directory.CreateUserInput{
+		Username:   "room_err",
+		RoomNumber: "402",
+	}); !errors.Is(err, directory.ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported writing roomNumber without schema support, got %v", err)
+	}
+
+	// Standalone gecos works even when posix.mode=disabled (create, update, clear).
+	drvDisabled := newMockDriver(t, []string{dc.URL()}, config.FailoverModePriority)
+	drvDisabled.cfg.POSIX.Mode = config.POSIXModeDisabled
+	uDis, err := drvDisabled.CreateUser(ctx, directory.CreateUserInput{
+		Username: "gecosdisabled",
+		POSIX:    &directory.POSIXUser{Gecos: "Petr Petrov"},
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(posix.mode=disabled with gecos) failed: %v", err)
+	}
+	if uDis.POSIX == nil || uDis.POSIX.Gecos != "Petr Petrov" {
+		t.Fatalf("expected gecos read back in posix.mode=disabled, got %+v", uDis.POSIX)
+	}
+	newOffice := "Room 505"
+	uDisUpd, err := drvDisabled.UpdateUser(ctx, uDis.DN, directory.UpdateUserInput{
+		Office: &newOffice,
+		POSIX:  &directory.POSIXUser{Gecos: "Petr S. Petrov"},
+	})
+	if err != nil || uDisUpd.Office != "Room 505" || uDisUpd.POSIX == nil || uDisUpd.POSIX.Gecos != "Petr S. Petrov" {
+		t.Fatalf("UpdateUser(office + standalone gecos) failed: u=%+v err=%v", uDisUpd, err)
+	}
+	uDisClr, err := drvDisabled.UpdateUser(ctx, uDis.DN, directory.UpdateUserInput{
+		POSIX: &directory.POSIXUser{ClearGecos: true},
+	})
+	if err != nil || uDisClr.POSIX != nil {
+		t.Fatalf("UpdateUser(clear standalone gecos) failed: u=%+v err=%v", uDisClr, err)
+	}
+
+	// 2. When roomNumber is present in AD subschemaSubentry: SupportsRoomNumber=true and writes succeed.
+	dc.mu.Lock()
+	dc.entries[""] = mockLDAPEntry{
+		DN: "",
+		Attrs: map[string][]string{
+			"subschemaSubentry":   {"CN=Aggregate,CN=Schema,CN=Configuration,DC=lab,DC=local"},
+			"schemaNamingContext": {"CN=Schema,CN=Configuration,DC=lab,DC=local"},
+		},
+	}
+	dc.entries[strings.ToLower("CN=Aggregate,CN=Schema,CN=Configuration,DC=lab,DC=local")] = mockLDAPEntry{
+		DN: "CN=Aggregate,CN=Schema,CN=Configuration,DC=lab,DC=local",
+		Attrs: map[string][]string{
+			"objectClass": {"top", "subSchema"},
+			"attributeTypes": {
+				`( 0.9.2342.19200300.100.1.6 NAME 'roomNumber' SYNTAX '1.3.6.1.4.1.1466.115.121.1.15' )`,
+			},
+			"objectClasses": {
+				`( 1.2.840.113556.1.5.9 NAME 'user' SUP organizationalPerson STRUCTURAL MAY ( roomNumber ) )`,
+			},
+		},
+	}
+	dc.mu.Unlock()
+
+	drvRoom := newMockDriver(t, []string{dc.URL()}, config.FailoverModePriority)
+	drvRoom.RefreshSchema(ctx)
+	if !drvRoom.Capabilities().SupportsRoomNumber {
+		t.Fatal("expected SupportsRoomNumber=true when roomNumber is present in AD schema")
+	}
+	uRoom, err := drvRoom.CreateUser(ctx, directory.CreateUserInput{
+		Username:   "roomuser",
+		Office:     "Bldg A",
+		RoomNumber: "312B",
+	})
+	if err != nil || uRoom.Office != "Bldg A" || uRoom.RoomNumber != "312B" {
+		t.Fatalf("CreateUser with roomNumber failed: u=%+v err=%v", uRoom, err)
+	}
+	newRoom := "314C"
+	uRoomUpd, err := drvRoom.UpdateUser(ctx, uRoom.DN, directory.UpdateUserInput{RoomNumber: &newRoom})
+	if err != nil || uRoomUpd.RoomNumber != "314C" {
+		t.Fatalf("UpdateUser(roomNumber) failed: u=%+v err=%v", uRoomUpd, err)
 	}
 }

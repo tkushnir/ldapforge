@@ -7,6 +7,7 @@ import { api, fieldAllowed, hasCap, ObjectScope, userAvatarUrl } from '../api/cl
 import { useAuth } from '../auth/AuthContext';
 import { Pagination } from '../components/Pagination';
 import { UserAvatar } from '../components/UserAvatar';
+import { hasPOSIXAccount } from '../utils/userCreate';
 
 function parseScope(raw: string | null): ObjectScope {
   if (raw === 'all' || raw === 'system' || raw === 'organization') {
@@ -65,7 +66,7 @@ export function UsersPage() {
             className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
           >
             <UserPlus className="h-4 w-4" />
-            <span>{t('users.createTitle')}</span>
+            <span>{t('users.createButton')}</span>
           </Link>
         )}
       </div>
@@ -176,9 +177,9 @@ export function UsersPage() {
                     </td>
                     {showPOSIX && (
                       <td className="px-4 py-3 font-mono text-xs whitespace-nowrap">
-                        {u.posix ? (
+                        {hasPOSIXAccount(u.posix) ? (
                           <span className="inline-flex items-center rounded bg-emerald-50 px-2 py-0.5 text-emerald-800 border border-emerald-200">
-                            {u.posix.uid_number ?? '—'} / {u.posix.gid_number ?? '—'}
+                            {u.posix?.uid_number ?? '—'} / {u.posix?.gid_number ?? '—'}
                           </span>
                         ) : (
                           <span className="text-slate-400">—</span>

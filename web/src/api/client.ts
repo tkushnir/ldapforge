@@ -41,16 +41,50 @@ export interface Capabilities {
   supports_telegram?: boolean;
   supports_middle_name?: boolean;
   supports_other_mailbox?: boolean;
+  supports_room_number?: boolean;
 }
 
 export interface UIFieldConfig {
   label?: Record<string, string>;
 }
 
+export interface UIUserCreateFieldConfig {
+  key: string;
+  label?: Record<string, string>;
+  placeholder?: Record<string, string>;
+  required?: boolean;
+  input_type?: 'text' | 'email' | 'tel';
+  ascii_only?: boolean;
+}
+
+export interface UIUserCreateConfig {
+  mode: 'standard' | 'simplified' | 'operator_only';
+  allow_mode_switch: boolean;
+  layout: 'single_column' | 'two_column';
+  sections: {
+    avatar: boolean;
+    target_ou: boolean;
+    groups: boolean;
+    account_flags: boolean;
+    posix: 'toggle' | 'always' | 'hidden';
+    preview: boolean;
+  };
+  defaults: {
+    enabled: boolean;
+    must_change_password: boolean;
+    password_never_expires: boolean;
+    enable_posix: boolean;
+    login_shell?: string;
+  };
+  fields: UIUserCreateFieldConfig[];
+  autofill: Record<string, string>;
+}
+
 export interface UIConfig {
   fields?: {
     other_mailbox?: UIFieldConfig;
   };
+  user_create?: UIUserCreateConfig;
 }
 
 export interface MeResponse {
@@ -135,6 +169,8 @@ export interface User {
   mobile?: string;
   title: string;
   department: string;
+  physical_delivery_office_name?: string;
+  room_number?: string;
   company: string;
   l?: string;
   telegram?: string;

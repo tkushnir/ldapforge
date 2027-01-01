@@ -46,6 +46,7 @@ Use `ldapforge --validate-config` to verify configuration before deployment.
 | `AVATAR_MAX_SIZE_PX` | `290` | Target/maximum square avatar resolution in pixels (`32`..`1024`, e.g. `290`, `448`, `512`) |
 | `AVATAR_MAX_BYTES` | `102400` | Maximum stored avatar size in bytes (`8192`..`2097152`; default `100 KiB` matches Samba AD `thumbnailPhoto` schema limit; both JPEG and transparent PNG are supported with automatic re-encoding/downscaling to stay within the limit) |
 | `UI_OTHER_MAILBOX_LABEL` | `""` | Custom UI label for the `otherMailbox` user field: either a plain string (`Personal Email`) or a JSON locale map (`{"en":"Personal Email","ru":"Личный e-mail"}`); empty uses built-in i18n |
+| `UI_USER_CREATE_FILE` / `UI_USER_CREATE_YAML` | `""` | Optional path or inline YAML configuring the simplified Create User form and attribute auto-fill templates (`ui.user_create`) |
 | `PROTECTED_OBJECTS` | `""` | Extra comma-separated protected DNs, names, or SID suffixes (e.g. `-1105`) |
 | `ARCHIVE_OU` | `""` | Optional Archive OU to move soft-disabled users into |
 | `PASSWORD_MIN_LENGTH` | `14` | Minimum length offered by the UI password generator |
@@ -174,6 +175,86 @@ Validation, schema, and RBAC details:
 - **Strict email validation:** Non-empty `otherMailbox` values are strictly validated on both frontend and backend (plain `local@domain.tld` syntax, rejecting display names, missing TLD like `user@localhost`, spaces, and control characters). Submitting an empty string clears the attribute.
 - **Directory schema support:** Built into Samba AD (`supports_other_mailbox: true`); automatically discovered on OpenLDAP via runtime schema probing (`subschemaSubentry`), attaching a compatible `AUXILIARY objectClass` if needed and hiding the field when absent from the OpenLDAP schema.
 - **RBAC:** Controlled via attribute name `otherMailbox` in `fields.users.visible`, `fields.users.editable`, and `fields.users.required` (included in the built-in `helpdesk` role's default editable fields and covered by `"*"` for `admin`).
+
+### Simplified Create User Form & Attribute Auto-Fill (`ui.user_create`)
+
+LDAPForge supports an optional declarative **simplified user-creation form** with single-column layout, custom localized field labels, virtual helper inputs (e.g. English first/last name for ASCII `gecos` and login suggestions), live attribute auto-fill templates, and an expandable POSIX toggle.
+
+When `ui.user_create` is omitted (or `mode: "standard"`), the classic two-column Create User form is shown.
+
+```yaml
+# config.yaml (or Helm config.ui.userCreate / UI_USER_CREATE_FILE)
+posix:
+  mode: "rfc2307"
+  default_shell: "/bin/zsh"   # pre-filled in Login Shell on Create User and used as fallback
+
+ui:
+  user_create:
+    mode: "simplified"        # "standard" (default) | "simplified" | "operator_only"
+    allow_mode_switch: true   # lets tree/admin users toggle between Simplified and Full form (default: true)
+    layout: "single_column"   # "single_column" (1 field per row, default) | "two_column"
+    sections:
+      avatar: true            # show avatar upload at top (default: true)
+      target_ou: false        # hide OU selector and use role default_user_ou / ldap.user_base_dn (default: false)
+      groups: true            # show initial group picker (default: true)
+      account_flags: false    # hide enabled/must-change/never-expires checkboxes and use defaults below (default: false)
+      posix: "toggle"         # "toggle" (checkbox collapsed by default) | "always" | "hidden"
+      preview: true           # show live preview of auto-filled attributes (default: true)
+    defaults:
+      enabled: true
+      must_change_password: true
+      password_never_expires: false
+      enable_posix: false     # when false and sections.posix == "toggle", UID/GID/home/shell are omitted (only gecos is written on Samba AD)
+      login_shell: "/bin/zsh" # optional override for posix.default_shell in simplified mode
+    fields:
+      - key: givenName
+        label: { en: "First Name (Russian)", ru: "Имя (по-русски)" }
+        required: true
+      - key: middleName
+        label: { en: "Middle Name (Russian)", ru: "Отчество (по-русски)" }
+      - key: sn
+        label: { en: "Last Name (Russian)", ru: "Фамилия (по-русски)" }
+        required: true
+      - key: first_name_en    # virtual helper field (not written directly to LDAP; available in autofill templates)
+        label: { en: "First Name (English)", ru: "Имя (по-английски)" }
+        required: true
+        ascii_only: true
+      - key: last_name_en     # virtual helper field
+        label: { en: "Last Name (English)", ru: "Фамилия (по-английски)" }
+        required: true
+        ascii_only: true
+      - key: username
+        label: { en: "Username", ru: "Имя пользователя" }
+        required: true
+        ascii_only: true
+      - key: department
+        label: { en: "Department", ru: "Название подразделения" }
+      - key: physicalDeliveryOfficeName  # or roomNumber (native in OpenLDAP; runtime schema-probed in Samba AD)
+        label: { en: "Room Number", ru: "Номер комнаты" }
+      - key: telephoneNumber
+        label: { en: "Work Phone", ru: "Рабочий телефон" }
+      - key: mobile
+        label: { en: "Mobile Phone", ru: "Мобильный телефон" }
+      - key: otherMailbox
+        label: { en: "Secondary E-mail", ru: "Дополнительный E-mail" }
+    autofill:
+      username: "{{first_name_en | initial | lower}}.{{last_name_en | lower}}"
+      cn: "{{username}}"
+      displayName: "{{sn}} {{givenName}} {{middleName}}"
+      mail: "{{username}}@corp.local"
+      gecos: "{{first_name_en}} {{last_name_en}}"
+```
+
+Key behaviors:
+- **Modes & role switching:**
+  - `mode: "simplified"` shows the simplified form by default for both `operator` and `tree` (admin) roles; when `allow_mode_switch: true`, `tree` users can switch between **Simplified form** and **Full form** at any time (`operator` users stay in simplified mode).
+  - `mode: "operator_only"` shows the simplified form for `operator` roles and the standard form by default for `tree` roles (with an optional toggle to simplified mode when `allow_mode_switch: true`).
+- **Auto-fill templates (`autofill`):**
+  - Supports `{{field}}` placeholders and pipe filters: `lower`, `upper`, `initial` (first character), `trim`, and `slug` (ASCII `[a-z0-9._-]`).
+  - Repeated spaces are automatically collapsed when optional fields (such as `middleName`) are empty; templates whose placeholders all evaluate to empty yield an empty string rather than stray suffixes like `@corp.local`.
+  - When `autofill.username` is set alongside a `username` input row, the username field auto-suggests live from the template until manually edited, with a quick **Auto** reset button.
+- **Room / office attributes:** Both `physicalDeliveryOfficeName` (built into `organizationalPerson` in Samba AD and OpenLDAP) and `roomNumber` (built into OpenLDAP `inetOrgPerson`; discovered dynamically via LDAP schema probing in Samba AD) are supported across user creation, profile editing, search, and RBAC.
+- **POSIX toggle & standalone `gecos`:** When `sections.posix: "toggle"` is unchecked (default `defaults.enable_posix: false`), `uidNumber`, `gidNumber`, `homeDirectory`/`unixHomeDirectory`, `loginShell`, and `msSFU30NisDomain` are not written; on Samba AD, standalone `gecos` (if filled via `autofill.gecos` or user input) is still validated as 7-bit ASCII and persisted independently (even when `posix.mode: "disabled"`).
 
 ## OIDC Integration
 

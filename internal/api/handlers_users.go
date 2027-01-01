@@ -67,11 +67,11 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 		masked := maskUserFields(u, actor.Policy)
 		switch posixFilter {
 		case "with":
-			if masked.POSIX == nil {
+			if !masked.POSIX.HasAccount() {
 				continue
 			}
 		case "without":
-			if masked.POSIX != nil {
+			if masked.POSIX.HasAccount() {
 				continue
 			}
 		}
@@ -241,6 +241,8 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		!checkField("mobile", in.Mobile) ||
 		!checkField("title", in.Title) ||
 		!checkField("department", in.Department) ||
+		!checkField("physicalDeliveryOfficeName", in.Office, "office") ||
+		!checkField("roomNumber", in.RoomNumber) ||
 		!checkField("company", in.Company) ||
 		!checkField("l", in.Locality, "locality") ||
 		!checkField("telegram", in.Telegram) ||
@@ -585,6 +587,12 @@ func maskUserFields(u directory.User, p *rbac.EffectivePolicy) directory.User {
 	}
 	if !p.IsFieldVisible("department") {
 		u.Department = ""
+	}
+	if !p.IsFieldVisible("physicalDeliveryOfficeName") && !p.IsFieldVisible("office") {
+		u.Office = ""
+	}
+	if !p.IsFieldVisible("roomNumber") {
+		u.RoomNumber = ""
 	}
 	if !p.IsFieldVisible("company") {
 		u.Company = ""

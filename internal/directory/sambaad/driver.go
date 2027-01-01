@@ -16,10 +16,16 @@ import (
 )
 
 type Driver struct {
-	cfg            *config.Config
-	cm             *directory.ConnManager
-	guard          *directory.Guardrails
-	telegramSchema *directory.SchemaCache
+	cfg              *config.Config
+	cm               *directory.ConnManager
+	guard            *directory.Guardrails
+	telegramSchema   *directory.SchemaCache
+	roomNumberSchema *directory.SchemaCache
+}
+
+type optionalUserSchemas struct {
+	telegram   directory.SchemaAttrSupport
+	roomNumber directory.SchemaAttrSupport
 }
 
 var adUserBaseClasses = []string{"user", "organizationalPerson", "person", "top"}
@@ -30,10 +36,11 @@ func init() {
 
 func New(cfg *config.Config, cm *directory.ConnManager, guard *directory.Guardrails) (directory.DirectoryDriver, error) {
 	return &Driver{
-		cfg:            cfg,
-		cm:             cm,
-		guard:          guard,
-		telegramSchema: directory.NewSchemaCache(directory.DefaultSchemaCacheTTL),
+		cfg:              cfg,
+		cm:               cm,
+		guard:            guard,
+		telegramSchema:   directory.NewSchemaCache(directory.DefaultSchemaCacheTTL),
+		roomNumberSchema: directory.NewSchemaCache(directory.DefaultSchemaCacheTTL),
 	}, nil
 }
 
@@ -56,17 +63,39 @@ func (d *Driver) Capabilities() directory.Capabilities {
 		SupportsTelegram:     d.telegramSchema.Get().Supported,
 		SupportsMiddleName:   true,
 		SupportsOtherMailbox: true,
+		SupportsRoomNumber:   d.roomNumberSchema.Get().Supported,
 	}
 }
 
-func (d *Driver) ensureTelegramSchema(c *directory.Conn) directory.SchemaAttrSupport {
-	return d.telegramSchema.Ensure(func() (directory.SchemaAttrSupport, error) {
-		return directory.ProbeSchemaAttribute(c, directory.TelegramAttribute, adUserBaseClasses, true)
-	})
+func (d *Driver) ensureSchemas(c *directory.Conn) optionalUserSchemas {
+	tg, tgOK := d.telegramSchema.Fresh()
+	rn, rnOK := d.roomNumberSchema.Fresh()
+	if tgOK && rnOK {
+		return optionalUserSchemas{telegram: tg, roomNumber: rn}
+	}
+	res, err := directory.ProbeSchemaAttributes(
+		c,
+		[]string{directory.TelegramAttribute, directory.RoomNumberAttribute},
+		adUserBaseClasses,
+		true,
+	)
+	if err != nil {
+		return optionalUserSchemas{
+			telegram:   d.telegramSchema.Get(),
+			roomNumber: d.roomNumberSchema.Get(),
+		}
+	}
+	tg = res[strings.ToLower(directory.TelegramAttribute)]
+	rn = res[strings.ToLower(directory.RoomNumberAttribute)]
+	d.telegramSchema.Set(tg)
+	d.roomNumberSchema.Set(rn)
+	return optionalUserSchemas{telegram: tg, roomNumber: rn}
 }
 
 func (d *Driver) RefreshSchema(ctx context.Context) {
-	if _, ok := d.telegramSchema.Fresh(); ok {
+	_, tgOK := d.telegramSchema.Fresh()
+	_, rnOK := d.roomNumberSchema.Fresh()
+	if tgOK && rnOK {
 		return
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -76,7 +105,7 @@ func (d *Driver) RefreshSchema(ctx context.Context) {
 		return
 	}
 	defer c.Close()
-	d.ensureTelegramSchema(c)
+	d.ensureSchemas(c)
 }
 
 func (d *Driver) Ping(ctx context.Context) error {
@@ -98,7 +127,7 @@ func (d *Driver) Ping(ctx context.Context) error {
 	if _, err := c.Search(req); err != nil {
 		return err
 	}
-	d.ensureTelegramSchema(c)
+	d.ensureSchemas(c)
 	return nil
 }
 
@@ -275,23 +304,30 @@ func (d *Driver) resolveUserGroups(c *directory.Conn, userDN string, directMembe
 	return out
 }
 
-func (d *Driver) userAttrs(tg directory.SchemaAttrSupport) []string {
+func (d *Driver) userAttrs(schemas optionalUserSchemas) []string {
 	attrs := []string{
 		"dn", "cn", "sAMAccountName", "userPrincipalName", "displayName",
 		"givenName", "middleName", "sn", "mail", "otherMailbox", "telephoneNumber", "mobile", "title", "department",
-		"company", "l", "description", "userAccountControl", "msDS-User-Account-Control-Computed",
+		"physicalDeliveryOfficeName", "company", "l", "gecos", "description", "userAccountControl", "msDS-User-Account-Control-Computed",
 		"lockoutTime", "pwdLastSet", "accountExpires", "objectSid", "memberOf",
 		"isCriticalSystemObject", "servicePrincipalName",
 	}
-	if tg.Supported {
-		attr := tg.AttrName
+	if schemas.roomNumber.Supported {
+		attr := schemas.roomNumber.AttrName
+		if attr == "" {
+			attr = directory.RoomNumberAttribute
+		}
+		attrs = append(attrs, attr)
+	}
+	if schemas.telegram.Supported {
+		attr := schemas.telegram.AttrName
 		if attr == "" {
 			attr = directory.TelegramAttribute
 		}
 		attrs = append(attrs, attr)
 	}
 	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 {
-		attrs = append(attrs, "uidNumber", "gidNumber", "unixHomeDirectory", "loginShell", "gecos", "msSFU30NisDomain")
+		attrs = append(attrs, "uidNumber", "gidNumber", "unixHomeDirectory", "loginShell", "msSFU30NisDomain")
 	}
 	return attrs
 }
@@ -316,21 +352,28 @@ func (d *Driver) ListUsers(ctx context.Context, q directory.UserQuery) (*directo
 		base = d.cfg.LDAP.BaseDN
 	}
 
-	tg := d.ensureTelegramSchema(c)
+	schemas := d.ensureSchemas(c)
 
 	filter := "(&(objectClass=user)(objectCategory=person)(!(objectClass=computer))"
 	if s := strings.TrimSpace(q.Search); s != "" {
 		esc := ldap.EscapeFilter(s)
-		tgClause := ""
-		if tg.Supported {
-			attr := tg.AttrName
+		var extraClauses strings.Builder
+		if schemas.roomNumber.Supported {
+			attr := schemas.roomNumber.AttrName
+			if attr == "" {
+				attr = directory.RoomNumberAttribute
+			}
+			extraClauses.WriteString("(" + attr + "=*" + esc + "*)")
+		}
+		if schemas.telegram.Supported {
+			attr := schemas.telegram.AttrName
 			if attr == "" {
 				attr = directory.TelegramAttribute
 			}
-			tgClause = "(" + attr + "=*" + esc + "*)"
+			extraClauses.WriteString("(" + attr + "=*" + esc + "*)")
 		}
-		filter += fmt.Sprintf("(|(sAMAccountName=*%s*)(cn=*%s*)(displayName=*%s*)(mail=*%s*)(otherMailbox=*%s*)(givenName=*%s*)(middleName=*%s*)(sn=*%s*)(mobile=*%s*)(department=*%s*)(company=*%s*)(l=*%s*)(title=*%s*)%s)",
-			esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, tgClause)
+		filter += fmt.Sprintf("(|(sAMAccountName=*%s*)(cn=*%s*)(displayName=*%s*)(mail=*%s*)(otherMailbox=*%s*)(givenName=*%s*)(middleName=*%s*)(sn=*%s*)(mobile=*%s*)(department=*%s*)(physicalDeliveryOfficeName=*%s*)(company=*%s*)(l=*%s*)(title=*%s*)%s)",
+			esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, extraClauses.String())
 	}
 	filter += ")"
 
@@ -340,7 +383,7 @@ func (d *Driver) ListUsers(ctx context.Context, q directory.UserQuery) (*directo
 		ldap.NeverDerefAliases,
 		0, 0, false,
 		filter,
-		d.userAttrs(tg),
+		d.userAttrs(schemas),
 		nil,
 	)
 	entries, err := d.cm.SearchPaged(c, req)
@@ -370,11 +413,11 @@ func (d *Driver) ListUsers(ctx context.Context, q directory.UserQuery) (*directo
 		}
 		switch strings.ToLower(q.POSIX) {
 		case "with":
-			if u.POSIX == nil {
+			if !u.POSIX.HasAccount() {
 				continue
 			}
 		case "without":
-			if u.POSIX != nil {
+			if u.POSIX.HasAccount() {
 				continue
 			}
 		}
@@ -440,8 +483,8 @@ func (d *Driver) listAvatarObjects(c *directory.Conn, base string) map[string]bo
 }
 
 func (d *Driver) getUserOnConn(c *directory.Conn, dn string) (*directory.User, error) {
-	tg := d.ensureTelegramSchema(c)
-	attrs := append(d.userAttrs(tg), "thumbnailPhoto")
+	schemas := d.ensureSchemas(c)
+	attrs := append(d.userAttrs(schemas), "thumbnailPhoto")
 	req := ldap.NewSearchRequest(
 		dn,
 		ldap.ScopeBaseObject,
@@ -491,10 +534,23 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 	}
 	defer c.Close()
 
+	// Validate optional standalone gecos (supported on Samba AD even when POSIX UID/GID are not set).
+	var gecos string
+	if in.POSIX != nil {
+		gecos = strings.TrimSpace(in.POSIX.Gecos)
+		if gecos != "" {
+			if err := directory.ValidateGecos(gecos); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	// Prepare optional RFC2307 POSIX attributes with strict uniqueness verification.
+	// Only allocate/write UID/GID/homeDir/shell when POSIX account fields are requested,
+	// so standalone gecos never triggers unwanted POSIX UID/GID allocation.
 	var posixUID, posixGID *int64
-	var homeDir, loginShell, gecos string
-	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 && (in.POSIX != nil || in.AutoAllocatePOSIX) {
+	var homeDir, loginShell string
+	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 && (in.AutoAllocatePOSIX || in.POSIX.HasAccount()) {
 		wantUPG := d.cfg.POSIX.UserPrivateGroup
 		if in.UserPrivateGroup != nil {
 			wantUPG = *in.UserPrivateGroup
@@ -504,12 +560,6 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 			posixGID = in.POSIX.GIDNumber
 			homeDir = strings.TrimSpace(in.POSIX.HomeDirectory)
 			loginShell = strings.TrimSpace(in.POSIX.LoginShell)
-			gecos = strings.TrimSpace(in.POSIX.Gecos)
-			if gecos != "" {
-				if err := directory.ValidateGecos(gecos); err != nil {
-					return nil, err
-				}
-			}
 		}
 		useUPG := wantUPG && posixGID == nil
 		if posixUID == nil && (in.AutoAllocatePOSIX || d.cfg.POSIX.AutoAllocate) {
@@ -562,11 +612,15 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 	}
 
 	tgVal := strings.TrimSpace(in.Telegram)
-	var tg directory.SchemaAttrSupport
-	if tgVal != "" {
-		tg = d.ensureTelegramSchema(c)
-		if !tg.Supported {
+	rnVal := strings.TrimSpace(in.RoomNumber)
+	var schemas optionalUserSchemas
+	if tgVal != "" || rnVal != "" {
+		schemas = d.ensureSchemas(c)
+		if tgVal != "" && !schemas.telegram.Supported {
 			return nil, fmt.Errorf("%w: attribute %q is not defined in the directory schema", directory.ErrUnsupported, directory.TelegramAttribute)
+		}
+		if rnVal != "" && !schemas.roomNumber.Supported {
+			return nil, fmt.Errorf("%w: attribute %q is not defined in the directory schema", directory.ErrUnsupported, directory.RoomNumberAttribute)
 		}
 	}
 
@@ -577,8 +631,11 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 	}
 
 	objectClasses := []string{"top", "person", "organizationalPerson", "user"}
-	if tgVal != "" && tg.AuxObjectClass != "" {
-		objectClasses = append(objectClasses, tg.AuxObjectClass)
+	if tgVal != "" && schemas.telegram.AuxObjectClass != "" {
+		objectClasses = append(objectClasses, schemas.telegram.AuxObjectClass)
+	}
+	if rnVal != "" && schemas.roomNumber.AuxObjectClass != "" && !strings.EqualFold(schemas.roomNumber.AuxObjectClass, schemas.telegram.AuxObjectClass) {
+		objectClasses = append(objectClasses, schemas.roomNumber.AuxObjectClass)
 	}
 
 	addReq := ldap.NewAddRequest(dn, nil)
@@ -610,11 +667,19 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 	addOpt("mobile", in.Mobile)
 	addOpt("title", in.Title)
 	addOpt("department", in.Department)
+	addOpt("physicalDeliveryOfficeName", in.Office)
 	addOpt("company", in.Company)
 	addOpt("l", in.Locality)
 	addOpt("description", in.Description)
+	if rnVal != "" {
+		attr := schemas.roomNumber.AttrName
+		if attr == "" {
+			attr = directory.RoomNumberAttribute
+		}
+		addReq.Attribute(attr, []string{rnVal})
+	}
 	if tgVal != "" {
-		attr := tg.AttrName
+		attr := schemas.telegram.AttrName
 		if attr == "" {
 			attr = directory.TelegramAttribute
 		}
@@ -631,7 +696,7 @@ func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (
 	addOpt("loginShell", loginShell)
 	addOpt("gecos", gecos)
 	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 && d.cfg.POSIX.NISDomain != "" &&
-		(posixUID != nil || posixGID != nil || homeDir != "" || loginShell != "" || gecos != "") {
+		(posixUID != nil || posixGID != nil || homeDir != "" || loginShell != "") {
 		addReq.Attribute("msSFU30NisDomain", []string{d.cfg.POSIX.NISDomain})
 	}
 
@@ -754,49 +819,63 @@ func (d *Driver) UpdateUser(ctx context.Context, dn string, in directory.UpdateU
 	apply("mobile", in.Mobile)
 	apply("title", in.Title)
 	apply("department", in.Department)
+	apply("physicalDeliveryOfficeName", in.Office)
 	apply("company", in.Company)
 	apply("l", in.Locality)
 	apply("description", in.Description)
 
-	if in.Telegram != nil {
-		tg := d.ensureTelegramSchema(c)
-		ok, err := directory.ApplyOptionalSchemaAttrUpdate(c, dn, directory.TelegramAttribute, tg, *in.Telegram, mod)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			changes++
-		}
-	}
-
-	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 && in.POSIX != nil {
-		posixChanged := false
-		if in.POSIX.UIDNumber != nil {
-			ok, err := directory.CheckPOSIXIDUnique(d.cm, c, d.cfg.LDAP.BaseDN, posixObjectFilter(directory.POSIXIDUID), directory.POSIXIDUID, *in.POSIX.UIDNumber, dn)
+	if in.Telegram != nil || in.RoomNumber != nil {
+		schemas := d.ensureSchemas(c)
+		if in.RoomNumber != nil {
+			ok, err := directory.ApplyOptionalSchemaAttrUpdate(c, dn, directory.RoomNumberAttribute, schemas.roomNumber, *in.RoomNumber, mod)
 			if err != nil {
 				return nil, err
 			}
-			if !ok {
-				return nil, fmt.Errorf("%w: uidNumber %d", directory.ErrDuplicatePOSIXID, *in.POSIX.UIDNumber)
+			if ok {
+				changes++
 			}
-			mod.Replace("uidNumber", []string{strconv.FormatInt(*in.POSIX.UIDNumber, 10)})
-			changes++
-			posixChanged = true
 		}
-		if in.POSIX.GIDNumber != nil {
-			mod.Replace("gidNumber", []string{strconv.FormatInt(*in.POSIX.GIDNumber, 10)})
-			changes++
-			posixChanged = true
+		if in.Telegram != nil {
+			ok, err := directory.ApplyOptionalSchemaAttrUpdate(c, dn, directory.TelegramAttribute, schemas.telegram, *in.Telegram, mod)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				changes++
+			}
 		}
-		if in.POSIX.HomeDirectory != "" {
-			mod.Replace("unixHomeDirectory", []string{strings.TrimSpace(in.POSIX.HomeDirectory)})
-			changes++
-			posixChanged = true
-		}
-		if in.POSIX.LoginShell != "" {
-			mod.Replace("loginShell", []string{strings.TrimSpace(in.POSIX.LoginShell)})
-			changes++
-			posixChanged = true
+	}
+
+	if in.POSIX != nil {
+		posixChanged := false
+		if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 {
+			if in.POSIX.UIDNumber != nil {
+				ok, err := directory.CheckPOSIXIDUnique(d.cm, c, d.cfg.LDAP.BaseDN, posixObjectFilter(directory.POSIXIDUID), directory.POSIXIDUID, *in.POSIX.UIDNumber, dn)
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					return nil, fmt.Errorf("%w: uidNumber %d", directory.ErrDuplicatePOSIXID, *in.POSIX.UIDNumber)
+				}
+				mod.Replace("uidNumber", []string{strconv.FormatInt(*in.POSIX.UIDNumber, 10)})
+				changes++
+				posixChanged = true
+			}
+			if in.POSIX.GIDNumber != nil {
+				mod.Replace("gidNumber", []string{strconv.FormatInt(*in.POSIX.GIDNumber, 10)})
+				changes++
+				posixChanged = true
+			}
+			if in.POSIX.HomeDirectory != "" {
+				mod.Replace("unixHomeDirectory", []string{strings.TrimSpace(in.POSIX.HomeDirectory)})
+				changes++
+				posixChanged = true
+			}
+			if in.POSIX.LoginShell != "" {
+				mod.Replace("loginShell", []string{strings.TrimSpace(in.POSIX.LoginShell)})
+				changes++
+				posixChanged = true
+			}
 		}
 		if gecos := strings.TrimSpace(in.POSIX.Gecos); gecos != "" {
 			if err := directory.ValidateGecos(gecos); err != nil {
@@ -804,11 +883,9 @@ func (d *Driver) UpdateUser(ctx context.Context, dn string, in directory.UpdateU
 			}
 			mod.Replace("gecos", []string{gecos})
 			changes++
-			posixChanged = true
 		} else if in.POSIX.ClearGecos {
 			mod.Replace("gecos", []string{})
 			changes++
-			posixChanged = true
 		}
 		if posixChanged && d.cfg.POSIX.NISDomain != "" {
 			mod.Replace("msSFU30NisDomain", []string{d.cfg.POSIX.NISDomain})
@@ -1672,6 +1749,8 @@ func (d *Driver) entryToUser(e *ldap.Entry) directory.User {
 		Mobile:             e.GetAttributeValue("mobile"),
 		Title:              e.GetAttributeValue("title"),
 		Department:         e.GetAttributeValue("department"),
+		Office:             e.GetAttributeValue("physicalDeliveryOfficeName"),
+		RoomNumber:         e.GetAttributeValue(directory.RoomNumberAttribute),
 		Company:            e.GetAttributeValue("company"),
 		Locality:           e.GetAttributeValue("l"),
 		Telegram:           e.GetAttributeValue(directory.TelegramAttribute),
@@ -1706,6 +1785,8 @@ func (d *Driver) entryToUser(e *ldap.Entry) directory.User {
 		if pu.UIDNumber != nil || pu.GIDNumber != nil || pu.HomeDirectory != "" || pu.LoginShell != "" || pu.Gecos != "" {
 			u.POSIX = pu
 		}
+	} else if gecos := e.GetAttributeValue("gecos"); gecos != "" {
+		u.POSIX = &directory.POSIXUser{Gecos: gecos}
 	}
 	return u
 }

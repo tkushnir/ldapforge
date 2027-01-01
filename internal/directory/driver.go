@@ -83,6 +83,7 @@ type Capabilities struct {
 	SupportsTelegram     bool     `json:"supports_telegram"`
 	SupportsMiddleName   bool     `json:"supports_middle_name"`
 	SupportsOtherMailbox bool     `json:"supports_other_mailbox"`
+	SupportsRoomNumber   bool     `json:"supports_room_number"`
 }
 
 // AuthIdentity represents the identity resolved during direct LDAP login.
@@ -119,6 +120,14 @@ type POSIXUser struct {
 	NISDomain     string `json:"nis_domain,omitempty"`
 }
 
+// HasAccount reports whether any POSIX account identity attribute (other than standalone gecos) is set.
+func (p *POSIXUser) HasAccount() bool {
+	if p == nil {
+		return false
+	}
+	return p.UIDNumber != nil || p.GIDNumber != nil || strings.TrimSpace(p.HomeDirectory) != "" || strings.TrimSpace(p.LoginShell) != ""
+}
+
 type User struct {
 	DN                 string     `json:"dn"`
 	ID                 string     `json:"id"`
@@ -135,6 +144,8 @@ type User struct {
 	Mobile             string     `json:"mobile"`
 	Title              string     `json:"title"`
 	Department         string     `json:"department"`
+	Office             string     `json:"physical_delivery_office_name,omitempty"`
+	RoomNumber         string     `json:"room_number,omitempty"`
 	Company            string     `json:"company"`
 	Locality           string     `json:"l"`
 	Telegram           string     `json:"telegram,omitempty"`
@@ -226,6 +237,8 @@ type CreateUserInput struct {
 	Mobile             string     `json:"mobile"`
 	Title              string     `json:"title"`
 	Department         string     `json:"department"`
+	Office             string     `json:"physical_delivery_office_name,omitempty"`
+	RoomNumber         string     `json:"room_number,omitempty"`
 	Company            string     `json:"company"`
 	Locality           string     `json:"l"`
 	Telegram           string     `json:"telegram,omitempty"`
@@ -255,6 +268,8 @@ type UpdateUserInput struct {
 	Mobile          *string    `json:"mobile,omitempty"`
 	Title           *string    `json:"title,omitempty"`
 	Department      *string    `json:"department,omitempty"`
+	Office          *string    `json:"physical_delivery_office_name,omitempty"`
+	RoomNumber      *string    `json:"room_number,omitempty"`
 	Company         *string    `json:"company,omitempty"`
 	Locality        *string    `json:"l,omitempty"`
 	Telegram        *string    `json:"telegram,omitempty"`

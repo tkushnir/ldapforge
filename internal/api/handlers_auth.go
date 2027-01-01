@@ -354,6 +354,12 @@ func (s *Server) buildMeResponse(ctx context.Context, sess *auth.Session, policy
 			"label": lbl,
 		}
 	}
+	uiMap := map[string]any{
+		"fields": uiFields,
+	}
+	if uc := s.cfg.UI.UserCreate.ToAPI(); uc != nil {
+		uiMap["user_create"] = uc
+	}
 
 	defaultCN := s.cfg.LDAP.DefaultCN
 	if defaultCN == "" {
@@ -364,9 +370,7 @@ func (s *Server) buildMeResponse(ctx context.Context, sess *auth.Session, policy
 		"user":         userMap,
 		"policy":       policy,
 		"capabilities": s.driver.Capabilities(),
-		"ui": map[string]any{
-			"fields": uiFields,
-		},
+		"ui":           uiMap,
 		"directory": map[string]any{
 			"base_dn":             s.cfg.LDAP.BaseDN,
 			"user_base_dn":        s.cfg.LDAP.UserBaseDN,

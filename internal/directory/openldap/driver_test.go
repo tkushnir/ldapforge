@@ -1041,3 +1041,44 @@ func TestDefaultCNUsernameAndOverride(t *testing.T) {
 		t.Fatalf("expected explicit CN override, got %+v", uOverride)
 	}
 }
+
+func TestOfficeRoomNumberAndPOSIXOptOut(t *testing.T) {
+	ctx := t.Context()
+	dc := newMockOpenLDAPServer(t)
+	drv := newMockOpenLDAPDriver(t, []string{dc.URL()}, config.FailoverModePriority)
+
+	if !drv.Capabilities().SupportsRoomNumber {
+		t.Fatal("expected OpenLDAP inetOrgPerson to report SupportsRoomNumber=true")
+	}
+
+	// AutoAllocatePOSIX=false with no POSIX identity fields creates inetOrgPerson without posixAccount.
+	u, err := drv.CreateUser(ctx, directory.CreateUserInput{
+		Username:          "nopoix",
+		DisplayName:       "No POSIX User",
+		Office:            "HQ-2",
+		RoomNumber:        "205",
+		AutoAllocatePOSIX: false,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser without POSIX failed: %v", err)
+	}
+	if u.Office != "HQ-2" || u.RoomNumber != "205" || u.POSIX != nil {
+		t.Fatalf("expected Office=HQ-2 RoomNumber=205 POSIX=nil, got %+v", u)
+	}
+
+	foundOffice, err := drv.ListUsers(ctx, directory.UserQuery{Search: "HQ-2", POSIX: "without", All: true})
+	if err != nil || foundOffice.Total != 1 {
+		t.Fatalf("expected search by office under POSIX=without, got %+v (err=%v)", foundOffice, err)
+	}
+	foundRoom, err := drv.ListUsers(ctx, directory.UserQuery{Search: "205", All: true})
+	if err != nil || foundRoom.Total != 1 {
+		t.Fatalf("expected search by roomNumber, got %+v (err=%v)", foundRoom, err)
+	}
+
+	newOffice := "HQ-3"
+	newRoom := "308"
+	upd, err := drv.UpdateUser(ctx, u.DN, directory.UpdateUserInput{Office: &newOffice, RoomNumber: &newRoom})
+	if err != nil || upd.Office != "HQ-3" || upd.RoomNumber != "308" {
+		t.Fatalf("UpdateUser(office, roomNumber) failed: u=%+v err=%v", upd, err)
+	}
+}

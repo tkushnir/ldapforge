@@ -1059,6 +1059,8 @@ func TestAPIProfileFieldsAndTelegramRBAC(t *testing.T) {
 		{"cn": "Blocked Name"},
 		{"middle_name": "Blocked"},
 		{"other_mailbox": "blocked@example.com"},
+		{"physical_delivery_office_name": "Blocked Room"},
+		{"room_number": "999"},
 		{"mobile": "+1-000"},
 		{"l": "Paris"},
 		{"telegram": "@blocked"},
@@ -1091,6 +1093,17 @@ func TestAPIMeExposesLocalizedOtherMailboxLabel(t *testing.T) {
 					},
 				},
 			},
+			UserCreate: config.UserCreateConfig{
+				Mode:   config.UserCreateModeSimplified,
+				Layout: config.UserCreateLayoutSingleColumn,
+				Defaults: config.UserCreateDefaultsConfig{
+					LoginShell: "/bin/zsh",
+				},
+				Autofill: map[string]string{
+					"cn":    "{{username}}",
+					"gecos": "{{first_name_en}} {{last_name_en}}",
+				},
+			},
 		},
 		Auth: config.AuthConfig{
 			SessionSecret: "0123456789abcdef0123456789abcdef",
@@ -1099,6 +1112,9 @@ func TestAPIMeExposesLocalizedOtherMailboxLabel(t *testing.T) {
 			LDAPEnabled:   true,
 		},
 		Roles: roles,
+	}
+	if err := cfg.UI.UserCreate.Validate(); err != nil {
+		t.Fatal(err)
 	}
 	sm, err := auth.NewSessionManager(cfg.Auth.SessionSecret, cfg.Auth.CookieName, false, time.Hour)
 	if err != nil {
@@ -1136,6 +1152,14 @@ func TestAPIMeExposesLocalizedOtherMailboxLabel(t *testing.T) {
 					Label map[string]string `json:"label"`
 				} `json:"other_mailbox"`
 			} `json:"fields"`
+			UserCreate struct {
+				Mode     string            `json:"mode"`
+				Layout   string            `json:"layout"`
+				Autofill map[string]string `json:"autofill"`
+				Defaults struct {
+					LoginShell string `json:"login_shell"`
+				} `json:"defaults"`
+			} `json:"user_create"`
 		} `json:"ui"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&resp)
@@ -1147,5 +1171,8 @@ func TestAPIMeExposesLocalizedOtherMailboxLabel(t *testing.T) {
 	lbl := resp.UI.Fields.OtherMailbox.Label
 	if lbl["default"] != "Secondary Email" || lbl["en"] != "Personal Email" || lbl["ru"] != "Личный e-mail" {
 		t.Fatalf("unexpected ui.fields.other_mailbox.label: %+v", lbl)
+	}
+	if resp.UI.UserCreate.Mode != config.UserCreateModeSimplified || resp.UI.UserCreate.Defaults.LoginShell != "/bin/zsh" || resp.UI.UserCreate.Autofill["cn"] != "{{username}}" {
+		t.Fatalf("unexpected ui.user_create payload: %+v", resp.UI.UserCreate)
 	}
 }

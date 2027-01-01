@@ -60,6 +60,9 @@ const (
 
 	// OtherMailboxAttribute is the LDAP attribute name for secondary user email addresses.
 	OtherMailboxAttribute = "otherMailbox"
+
+	// RoomNumberAttribute is the LDAP attribute name for user room numbers.
+	RoomNumberAttribute = "roomNumber"
 )
 
 // NewSchemaCache creates a TTL-bounded cache for a probed schema attribute.

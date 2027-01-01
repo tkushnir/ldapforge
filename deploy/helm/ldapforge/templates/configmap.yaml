@@ -52,8 +52,11 @@ data:
     avatar:
       max_size_px: {{ .Values.config.avatar.maxSizePx | default 290 }}
       max_bytes: {{ .Values.config.avatar.maxBytes | default 102400 }}
-    {{- if and .Values.config.ui .Values.config.ui.fields .Values.config.ui.fields.otherMailbox .Values.config.ui.fields.otherMailbox.label }}
+    {{- $hasOtherMailboxLabel := and .Values.config.ui .Values.config.ui.fields .Values.config.ui.fields.otherMailbox .Values.config.ui.fields.otherMailbox.label }}
+    {{- $hasUserCreate := and .Values.config.ui .Values.config.ui.userCreate }}
+    {{- if or $hasOtherMailboxLabel $hasUserCreate }}
     ui:
+      {{- if $hasOtherMailboxLabel }}
       fields:
         other_mailbox:
           {{- if kindIs "map" .Values.config.ui.fields.otherMailbox.label }}
@@ -62,6 +65,11 @@ data:
           {{- else }}
           label: {{ .Values.config.ui.fields.otherMailbox.label | quote }}
           {{- end }}
+      {{- end }}
+      {{- if $hasUserCreate }}
+      user_create:
+        {{- toYaml .Values.config.ui.userCreate | nindent 8 }}
+      {{- end }}
     {{- end }}
     guardrails:
       archive_ou: {{ .Values.config.guardrails.archiveOU | quote }}
