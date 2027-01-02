@@ -268,14 +268,15 @@ type PageResult[T any] struct {
 }
 
 type UserQuery struct {
-	Search   string
-	BaseOU   string
-	Status   string // "", "enabled", "disabled", "locked"
-	POSIX    string // "", "with", "without"
-	Scope    string // "", "all", "organization", "system"
-	Page     int
-	PageSize int
-	All      bool // when true, return all matching items without slicing
+	Search       string
+	BaseOU       string
+	Status       string // "", "enabled", "disabled", "locked"
+	POSIX        string // "", "with", "without"
+	Scope        string // "", "all", "organization", "system"
+	FieldFilters []UserFieldFilter
+	Page         int
+	PageSize     int
+	All          bool // when true, return all matching items without slicing
 }
 
 type GroupQuery struct {

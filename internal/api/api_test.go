@@ -85,6 +85,9 @@ func (m *mockDriver) ListUsers(_ context.Context, q directory.UserQuery) (*direc
 				continue
 			}
 		}
+		if len(q.FieldFilters) > 0 && !directory.MatchesUserFieldFilters(u, q.FieldFilters) {
+			continue
+		}
 		out = append(out, u)
 	}
 	sort.Slice(out, func(i, j int) bool {

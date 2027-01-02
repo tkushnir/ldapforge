@@ -1739,3 +1739,68 @@ func TestAdvancedADGroupsTypesNestingAndPrimaryGroup(t *testing.T) {
 		t.Fatalf("expected alice PrimaryGroup updated to Devs (1201), got %+v (err=%v)", aliceAfter, err)
 	}
 }
+
+func TestSambaADListUsersTelephoneSearchAndFieldFilters(t *testing.T) {
+	ctx := t.Context()
+	dc := newMockLDAPServer(t)
+	drv := newMockDriver(t, []string{dc.URL()}, config.FailoverModePriority)
+
+	dc.mu.Lock()
+	dc.entries[strings.ToLower("CN=alice,OU=Users,DC=lab,DC=local")] = mockLDAPEntry{
+		DN: "CN=alice,OU=Users,DC=lab,DC=local",
+		Attrs: map[string][]string{
+			"objectClass":     {"top", "person", "organizationalPerson", "user"},
+			"objectCategory":  {"person"},
+			"cn":              {"alice"},
+			"sAMAccountName":  {"alice"},
+			"department":      {"IT Operations"},
+			"telephoneNumber": {"+7-495-555-0101"},
+			"mobile":          {"+7-999-555-0101"},
+			"otherMailbox":    {"alice.alt@example.com"},
+			"thumbnailPhoto":  {"binary-photo-bytes"},
+		},
+	}
+	dc.entries[strings.ToLower("CN=bob,OU=Users,DC=lab,DC=local")] = mockLDAPEntry{
+		DN: "CN=bob,OU=Users,DC=lab,DC=local",
+		Attrs: map[string][]string{
+			"objectClass":    {"top", "person", "organizationalPerson", "user"},
+			"objectCategory": {"person"},
+			"cn":             {"bob"},
+			"sAMAccountName": {"bob"},
+			"department":     {"IT Support"},
+		},
+	}
+	dc.mu.Unlock()
+
+	// Global search matches telephoneNumber.
+	byPhone, err := drv.ListUsers(ctx, directory.UserQuery{Search: "555-0101", All: true})
+	if err != nil || byPhone.Total != 1 || byPhone.Items[0].Username != "alice" {
+		t.Fatalf("expected global search by telephoneNumber to find alice, got %+v (err=%v)", byPhone, err)
+	}
+
+	// Field filters combine department + missing mobile + missing avatar.
+	missingContact, err := drv.ListUsers(ctx, directory.UserQuery{
+		FieldFilters: []directory.UserFieldFilter{
+			{Field: "department", Op: directory.FilterOpContains, Value: "it"},
+			{Field: "mobile", Op: directory.FilterOpEmpty},
+			{Field: "otherMailbox", Op: directory.FilterOpEmpty},
+			{Field: "avatar", Op: directory.FilterOpEmpty},
+		},
+		All: true,
+	})
+	if err != nil || missingContact.Total != 1 || missingContact.Items[0].Username != "bob" {
+		t.Fatalf("expected bob for missing mobile/otherMailbox/avatar in IT, got %+v (err=%v)", missingContact, err)
+	}
+
+	// Avatar present filter works after HasAvatar enrichment.
+	withAvatar, err := drv.ListUsers(ctx, directory.UserQuery{
+		FieldFilters: []directory.UserFieldFilter{
+			{Field: "avatar", Op: directory.FilterOpPresent},
+			{Field: "telephoneNumber", Op: directory.FilterOpPresent},
+		},
+		All: true,
+	})
+	if err != nil || withAvatar.Total != 1 || withAvatar.Items[0].Username != "alice" {
+		t.Fatalf("expected alice for avatar:present + telephoneNumber:present, got %+v (err=%v)", withAvatar, err)
+	}
+}

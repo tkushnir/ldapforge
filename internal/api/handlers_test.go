@@ -1569,3 +1569,120 @@ func TestAPIAdvancedADGroupManagement(t *testing.T) {
 		t.Fatalf("expected updated user primary_group=%s, got %+v", devsDN, updUser.PrimaryGroup)
 	}
 }
+
+func TestAPIUserFieldFiltersAndRBACVisibility(t *testing.T) {
+	var auditBuf bytes.Buffer
+	ts, drv := newTestServer(t, &auditBuf)
+
+	aliceDN := "CN=alice,OU=Employees,DC=lab,DC=local"
+	bobDN := "CN=bob,OU=Employees,DC=lab,DC=local"
+	carolDN := "CN=carol,OU=Employees,DC=lab,DC=local"
+
+	drv.users = map[string]directory.User{
+		aliceDN: {
+			DN:              aliceDN,
+			ID:              directory.EncodeDN(aliceDN),
+			Username:        "alice",
+			DisplayName:     "Alice",
+			Email:           "alice@lab.local",
+			OtherMailbox:    "alice.alt@example.com",
+			TelephoneNumber: "101",
+			Mobile:          "+79001112233",
+			Department:      "IT Department",
+			Title:           "Lead Dev",
+			Company:         "Acme",
+			HasAvatar:       true,
+			OU:              "OU=Employees,DC=lab,DC=local",
+			Enabled:         true,
+		},
+		bobDN: {
+			DN:              bobDN,
+			ID:              directory.EncodeDN(bobDN),
+			Username:        "bob",
+			DisplayName:     "Bob",
+			Email:           "bob@lab.local",
+			TelephoneNumber: "102",
+			Department:      "IT Support",
+			Title:           "Support",
+			Company:         "Acme",
+			HasAvatar:       false,
+			OU:              "OU=Employees,DC=lab,DC=local",
+			Enabled:         true,
+		},
+		carolDN: {
+			DN:          carolDN,
+			ID:          directory.EncodeDN(carolDN),
+			Username:    "carol",
+			DisplayName: "Carol",
+			Email:       "",
+			Department:  "Accounting",
+			Title:       "Accountant",
+			HasAvatar:   false,
+			OU:          "OU=Employees,DC=lab,DC=local",
+			Enabled:     true,
+		},
+	}
+
+	admCookies, admCSRF := loginAs(t, ts.URL, "admin")
+	opCookies, opCSRF := loginAs(t, ts.URL, "hrop")
+
+	fetchUsers := func(cookies []*http.Cookie, csrf, qs string) directory.PageResult[directory.User] {
+		t.Helper()
+		resp := doReq(t, http.MethodGet, ts.URL+"/api/v1/users?"+qs, cookies, csrf, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/v1/users?%s failed with %d", qs, resp.StatusCode)
+		}
+		var page directory.PageResult[directory.User]
+		_ = json.NewDecoder(resp.Body).Decode(&page)
+		resp.Body.Close()
+		return page
+	}
+
+	// 1. Shorthand department + missing mobile -> only bob.
+	p := fetchUsers(admCookies, admCSRF, "department=IT&has_mobile=without")
+	if p.Total != 1 || p.Items[0].Username != "bob" {
+		t.Fatalf("expected only bob for department=IT&has_mobile=without, got %+v", p.Items)
+	}
+
+	// 2. Presence of otherMailbox + avatar -> only alice.
+	p = fetchUsers(admCookies, admCSRF, "has_other_mailbox=with&has_avatar=with")
+	if p.Total != 1 || p.Items[0].Username != "alice" {
+		t.Fatalf("expected only alice for has_other_mailbox=with&has_avatar=with, got %+v", p.Items)
+	}
+
+	// 3. Absence of telephoneNumber -> only carol.
+	p = fetchUsers(admCookies, admCSRF, "has_telephone=without")
+	if p.Total != 1 || p.Items[0].Username != "carol" {
+		t.Fatalf("expected only carol for has_telephone=without, got %+v", p.Items)
+	}
+
+	// 4. Generic repeatable filter expressions (title contains + company equals).
+	p = fetchUsers(admCookies, admCSRF, "filter=title:contains:dev&filter=company:equals:acme")
+	if p.Total != 1 || p.Items[0].Username != "alice" {
+		t.Fatalf("expected only alice for generic filter rules, got %+v", p.Items)
+	}
+
+	// 5. Invalid filter expressions return 400.
+	r := doReq(t, http.MethodGet, ts.URL+"/api/v1/users?has_mobile=maybe", admCookies, admCSRF, nil)
+	r.Body.Close()
+	if r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid has_mobile value, got %d", r.StatusCode)
+	}
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/users?filter=nonexistent:present", admCookies, admCSRF, nil)
+	r.Body.Close()
+	if r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unsupported filter field, got %d", r.StatusCode)
+	}
+
+	// 6. RBAC side-channel protection: HR operator only has visible_fields=[username, displayName, mail].
+	// Probing hidden fields (mobile, department, title) must be ignored and return all 3 users.
+	p = fetchUsers(opCookies, opCSRF, "department=IT&has_mobile=with&filter=title:contains:Lead")
+	if p.Total != 3 {
+		t.Fatalf("expected hidden field filters ignored for operator (3 users), got %d", p.Total)
+	}
+	// Filtering by visible field "mail" works for operator (carol has empty mail).
+	p = fetchUsers(opCookies, opCSRF, "has_mail=without")
+	if p.Total != 1 || p.Items[0].Username != "carol" {
+		t.Fatalf("expected visible field filter has_mail=without to return carol for operator, got %+v", p.Items)
+	}
+}

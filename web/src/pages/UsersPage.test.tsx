@@ -7,7 +7,15 @@ import { api, MeResponse, PageResult, User } from '../api/client';
 import { AuthProvider } from '../auth/AuthContext';
 import { UsersPage } from './UsersPage';
 
-function makeMe(overrides?: { posixEnabled?: boolean; canCreate?: boolean; visibleFields?: string[] }): MeResponse {
+function makeMe(overrides?: {
+  posixEnabled?: boolean;
+  canCreate?: boolean;
+  visibleFields?: string[];
+  supportsOtherMailbox?: boolean;
+  supportsAvatar?: boolean;
+  supportsTelegram?: boolean;
+  otherMailboxLabel?: Record<string, string>;
+}): MeResponse {
   return {
     user: {
       username: 'adminuser',
@@ -47,7 +55,13 @@ function makeMe(overrides?: { posixEnabled?: boolean; canCreate?: boolean; visib
       group_kinds: ['security'],
       supports_ou_tree: true,
       supports_archive_ou: true,
+      supports_other_mailbox: overrides?.supportsOtherMailbox ?? true,
+      supports_avatar: overrides?.supportsAvatar ?? true,
+      supports_telegram: overrides?.supportsTelegram ?? false,
     },
+    ui: overrides?.otherMailboxLabel
+      ? { fields: { other_mailbox: { label: overrides.otherMailboxLabel } } }
+      : undefined,
     directory: {
       base_dn: 'DC=lab,DC=local',
       user_base_dn: 'OU=Employees,DC=lab,DC=local',
@@ -81,7 +95,9 @@ const sampleUsersPage: PageResult<User> = {
       given_name: 'Alice',
       sn: 'Smith',
       mail: 'alice@lab.local',
-      telephone_number: '',
+      other_mailbox: 'alice.backup@example.com',
+      telephone_number: '+7-495-100-2000',
+      mobile: '+7-999-100-2000',
       title: 'Engineer',
       department: 'IT',
       company: '',
@@ -117,6 +133,7 @@ function renderUsersPage(initialEntry = '/users') {
 describe('UsersPage', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    window.localStorage.clear();
   });
 
   it('defaults to organization scope, shows POSIX/status filters, and updates queries on filter change', async () => {
@@ -170,5 +187,97 @@ describe('UsersPage', () => {
     expect(screen.queryByText('POSIX (UID/GID)')).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /Create User/i })).not.toBeInTheDocument();
     expect(screen.getAllByRole('combobox')).toHaveLength(2);
+  });
+
+  it('opens collapsible Filters panel, filters by department, presence of otherMailbox/telephone/mobile, custom rules, and auto-reveals table columns', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, 'me').mockResolvedValue(
+      makeMe({
+        posixEnabled: false,
+        otherMailboxLabel: { en: 'Backup Email', ru: 'Резервный e-mail' },
+      }),
+    );
+    const listSpy = vi.spyOn(api, 'listUsers').mockResolvedValue(sampleUsersPage);
+
+    renderUsersPage();
+    expect(await screen.findByText('alice')).toBeInTheDocument();
+
+    // Default table hides Department / Phone / Mobile / Backup Email until filtered or pinned.
+    const table = screen.getByRole('table');
+    expect(within(table).queryByText('Department')).not.toBeInTheDocument();
+    expect(within(table).queryByText('Backup Email')).not.toBeInTheDocument();
+
+    // Open Filters panel.
+    await user.click(screen.getByRole('button', { name: /Filters/i }));
+    await user.type(screen.getByLabelText('Department'), 'IT');
+    await user.selectOptions(screen.getByLabelText('Backup Email'), 'with');
+    await user.selectOptions(screen.getByLabelText('Phone'), 'with');
+    await user.selectOptions(screen.getByLabelText('Mobile Phone'), 'without');
+
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          department: 'IT',
+          has_other_mailbox: 'with',
+          has_telephone: 'with',
+          has_mobile: 'without',
+        }),
+      );
+    });
+
+    // Filtered fields automatically appear as table columns with their values and custom otherMailbox label!
+    expect(within(table).getByText('Department')).toBeInTheDocument();
+    expect(within(table).getByText('Backup Email')).toBeInTheDocument();
+    expect(within(table).getByText('Phone')).toBeInTheDocument();
+    expect(within(table).getByText('Mobile Phone')).toBeInTheDocument();
+    expect(within(table).getByText('alice.backup@example.com')).toBeInTheDocument();
+    expect(within(table).getByText('+7-495-100-2000')).toBeInTheDocument();
+
+    // Add a generic rule (Job Title contains "Engineer") and verify API call & Job Title column.
+    await user.selectOptions(screen.getByLabelText('Additional attribute filters'), 'title');
+    await user.type(screen.getByPlaceholderText('Value...'), 'Engineer');
+    await user.click(screen.getByRole('button', { name: 'Add filter' }));
+
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          filters: ['title:contains:Engineer'],
+        }),
+      );
+    });
+    expect(within(table).getByText('Job Title')).toBeInTheDocument();
+
+    // Reset filters clears all advanced filters and hides auto columns.
+    await user.click(screen.getByRole('button', { name: 'Reset filters' }));
+    await waitFor(() => {
+      expect(within(table).queryByText('Department')).not.toBeInTheDocument();
+      expect(within(table).queryByText('Backup Email')).not.toBeInTheDocument();
+    });
+  });
+
+  it('initializes advanced filters from URL and hides filters/columns for non-visible RBAC fields', async () => {
+    vi.spyOn(api, 'me').mockResolvedValue(
+      makeMe({
+        posixEnabled: false,
+        visibleFields: ['username', 'displayName', 'mail', 'department'],
+      }),
+    );
+    const listSpy = vi.spyOn(api, 'listUsers').mockResolvedValue(sampleUsersPage);
+
+    // URL includes both allowed (department) and disallowed (has_mobile, filter=title:contains:Eng) params.
+    renderUsersPage('/users?department=IT&has_mobile=without&filter=title:contains:Eng');
+
+    expect(await screen.findByText('alice')).toBeInTheDocument();
+    // Only RBAC-visible department is forwarded; hidden mobile and title are stripped!
+    expect(listSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        department: 'IT',
+        has_mobile: undefined,
+        filters: undefined,
+      }),
+    );
+    expect(screen.getByLabelText('Department')).toHaveValue('IT');
+    expect(screen.queryByLabelText('Mobile Phone')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Phone')).not.toBeInTheDocument();
   });
 });

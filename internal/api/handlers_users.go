@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -38,17 +40,23 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 		posixFilter = ""
 	}
 	scopeFilter := directory.NormalizeObjectScope(q.Get("scope"))
+	fieldFilters, err := parseUserListFilters(q, actor.Policy)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
 
 	// Fetch all matching users across baseOU (or BaseDN) and filter by RBAC OU scope
 	// before final pagination so directories with >200 users are never truncated.
 	start := time.Now()
 	allRes, err := s.driver.ListUsers(r.Context(), directory.UserQuery{
-		Search: q.Get("search"),
-		BaseOU: baseOU,
-		Status: q.Get("status"),
-		POSIX:  posixFilter,
-		Scope:  scopeFilter,
-		All:    true,
+		Search:       q.Get("search"),
+		BaseOU:       baseOU,
+		Status:       q.Get("status"),
+		POSIX:        posixFilter,
+		Scope:        scopeFilter,
+		FieldFilters: fieldFilters,
+		All:          true,
 	})
 	s.metrics.ObserveLDAP(s.driver.Name(), "list_users", err, time.Since(start))
 	if err != nil {
@@ -75,10 +83,82 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		}
+		if len(fieldFilters) > 0 && !directory.MatchesUserFieldFilters(masked, fieldFilters) {
+			continue
+		}
 		visible = append(visible, masked)
 	}
 
 	writeJSON(w, http.StatusOK, directory.Paginate(visible, page, pageSize))
+}
+
+func parseUserListFilters(q url.Values, p *rbac.EffectivePolicy) ([]directory.UserFieldFilter, error) {
+	var parsed []directory.UserFieldFilter
+
+	if dept := strings.TrimSpace(q.Get("department")); dept != "" {
+		parsed = append(parsed, directory.UserFieldFilter{
+			Field: "department",
+			Op:    directory.FilterOpContains,
+			Value: dept,
+		})
+	}
+
+	presenceParams := []struct {
+		param string
+		field string
+	}{
+		{"has_other_mailbox", "otherMailbox"},
+		{"has_telephone", "telephoneNumber"},
+		{"has_mobile", "mobile"},
+		{"has_mail", "mail"},
+		{"has_avatar", "avatar"},
+		{"has_telegram", "telegram"},
+	}
+	for _, sp := range presenceParams {
+		raw := strings.TrimSpace(q.Get(sp.param))
+		if raw == "" {
+			continue
+		}
+		op := directory.NormalizeUserFilterOp(raw)
+		if op != directory.FilterOpPresent && op != directory.FilterOpEmpty {
+			return nil, fmt.Errorf("invalid value %q for %s (expected with/present or without/empty)", raw, sp.param)
+		}
+		parsed = append(parsed, directory.UserFieldFilter{
+			Field: sp.field,
+			Op:    op,
+		})
+	}
+
+	for _, expr := range q["filter"] {
+		if strings.TrimSpace(expr) == "" {
+			continue
+		}
+		f, err := directory.ParseUserFieldFilter(expr)
+		if err != nil {
+			return nil, err
+		}
+		parsed = append(parsed, f)
+	}
+
+	if len(parsed) == 0 {
+		return nil, nil
+	}
+
+	// Enforce RBAC visible_fields strictly so hidden attributes cannot be probed via filter parameters.
+	allowed := make([]directory.UserFieldFilter, 0, len(parsed))
+	for _, f := range parsed {
+		if isUserFilterFieldVisible(p, f.Field) {
+			allowed = append(allowed, f)
+		}
+	}
+	return allowed, nil
+}
+
+func isUserFilterFieldVisible(p *rbac.EffectivePolicy, field string) bool {
+	if p == nil {
+		return false
+	}
+	return slices.ContainsFunc(directory.UserFilterFieldRBACNames(field), p.IsFieldVisible)
 }
 
 func (s *Server) handleGetUser(w http.ResponseWriter, r *http.Request) {

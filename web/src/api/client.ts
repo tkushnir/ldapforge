@@ -248,6 +248,14 @@ export interface Group {
 }
 
 export type ObjectScope = 'organization' | 'all' | 'system';
+export type PresenceFilter = '' | 'with' | 'without';
+export type UserFilterOp = 'contains' | 'equals' | 'present' | 'empty';
+
+export interface UserFilterRule {
+  field: string;
+  op: UserFilterOp;
+  value?: string;
+}
 
 export interface OUNode {
   dn: string;
@@ -365,13 +373,41 @@ export const api = {
   logout: () => apiFetch<{ status: string }>('/api/v1/auth/logout', { method: 'POST' }),
   me: () => apiFetch<MeResponse>('/api/v1/me'),
 
-  listUsers: (params: { search?: string; ou?: string; status?: string; posix?: string; scope?: ObjectScope; page?: number; page_size?: number }) => {
+  listUsers: (params: {
+    search?: string;
+    ou?: string;
+    status?: string;
+    posix?: string;
+    scope?: ObjectScope;
+    department?: string;
+    has_other_mailbox?: PresenceFilter;
+    has_telephone?: PresenceFilter;
+    has_mobile?: PresenceFilter;
+    has_mail?: PresenceFilter;
+    has_avatar?: PresenceFilter;
+    has_telegram?: PresenceFilter;
+    filters?: string[];
+    page?: number;
+    page_size?: number;
+  }) => {
     const sp = new URLSearchParams();
     if (params.search) sp.set('search', params.search);
     if (params.ou) sp.set('ou', params.ou);
     if (params.status) sp.set('status', params.status);
     if (params.posix) sp.set('posix', params.posix);
     if (params.scope) sp.set('scope', params.scope);
+    if (params.department) sp.set('department', params.department);
+    if (params.has_other_mailbox) sp.set('has_other_mailbox', params.has_other_mailbox);
+    if (params.has_telephone) sp.set('has_telephone', params.has_telephone);
+    if (params.has_mobile) sp.set('has_mobile', params.has_mobile);
+    if (params.has_mail) sp.set('has_mail', params.has_mail);
+    if (params.has_avatar) sp.set('has_avatar', params.has_avatar);
+    if (params.has_telegram) sp.set('has_telegram', params.has_telegram);
+    if (params.filters) {
+      for (const f of params.filters) {
+        if (f) sp.append('filter', f);
+      }
+    }
     if (params.page) sp.set('page', String(params.page));
     if (params.page_size) sp.set('page_size', String(params.page_size));
     return apiFetch<PageResult<User>>(`/api/v1/users?${sp.toString()}`);

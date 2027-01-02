@@ -1106,3 +1106,40 @@ func TestOpenLDAPRejectsADOnlyGroupOperations(t *testing.T) {
 		t.Fatalf("expected ErrUnsupported updating AD group category on OpenLDAP, got %v", err)
 	}
 }
+
+func TestOpenLDAPListUsersTelephoneSearchAndFieldFilters(t *testing.T) {
+	ctx := t.Context()
+	dc := newMockOpenLDAPServer(t)
+	dc.seed("uid=alice,ou=users,dc=lab,dc=local", map[string][]string{
+		"objectClass":      {"top", "person", "organizationalPerson", "inetOrgPerson"},
+		"uid":              {"alice"},
+		"cn":               {"Alice"},
+		"sn":               {"Smith"},
+		"departmentNumber": {"Engineering"},
+		"telephoneNumber":  {"+49-30-123456"},
+		"mobile":           {"+49-170-123456"},
+	})
+	dc.seed("uid=bob,ou=users,dc=lab,dc=local", map[string][]string{
+		"objectClass":      {"top", "person", "organizationalPerson", "inetOrgPerson"},
+		"uid":              {"bob"},
+		"cn":               {"Bob"},
+		"sn":               {"Jones"},
+		"departmentNumber": {"Engineering"},
+	})
+
+	drv := newMockOpenLDAPDriver(t, []string{dc.URL()}, config.FailoverModePriority)
+	byPhone, err := drv.ListUsers(ctx, directory.UserQuery{Search: "123456", All: true})
+	if err != nil || byPhone.Total != 1 || byPhone.Items[0].Username != "alice" {
+		t.Fatalf("expected OpenLDAP search by telephoneNumber to find alice, got %+v (err=%v)", byPhone, err)
+	}
+	noPhone, err := drv.ListUsers(ctx, directory.UserQuery{
+		FieldFilters: []directory.UserFieldFilter{
+			{Field: "department", Op: directory.FilterOpEquals, Value: "engineering"},
+			{Field: "telephoneNumber", Op: directory.FilterOpEmpty},
+		},
+		All: true,
+	})
+	if err != nil || noPhone.Total != 1 || noPhone.Items[0].Username != "bob" {
+		t.Fatalf("expected OpenLDAP filter department=engineering + telephoneNumber:empty to find bob, got %+v (err=%v)", noPhone, err)
+	}
+}

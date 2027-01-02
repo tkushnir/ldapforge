@@ -379,8 +379,8 @@ func (d *Driver) ListUsers(ctx context.Context, q directory.UserQuery) (*directo
 			}
 			extraClauses.WriteString("(" + attr + "=*" + esc + "*)")
 		}
-		filter += fmt.Sprintf("(|(sAMAccountName=*%s*)(cn=*%s*)(displayName=*%s*)(mail=*%s*)(otherMailbox=*%s*)(givenName=*%s*)(middleName=*%s*)(sn=*%s*)(mobile=*%s*)(department=*%s*)(physicalDeliveryOfficeName=*%s*)(company=*%s*)(l=*%s*)(title=*%s*)%s)",
-			esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, extraClauses.String())
+		filter += fmt.Sprintf("(|(sAMAccountName=*%s*)(cn=*%s*)(displayName=*%s*)(mail=*%s*)(otherMailbox=*%s*)(givenName=*%s*)(middleName=*%s*)(sn=*%s*)(telephoneNumber=*%s*)(mobile=*%s*)(department=*%s*)(physicalDeliveryOfficeName=*%s*)(company=*%s*)(l=*%s*)(title=*%s*)%s)",
+			esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, esc, extraClauses.String())
 	}
 	filter += ")"
 
@@ -441,6 +441,16 @@ func (d *Driver) ListUsers(ctx context.Context, q directory.UserQuery) (*directo
 				users[i].HasAvatar = true
 			}
 		}
+	}
+
+	if len(q.FieldFilters) > 0 {
+		filtered := make([]directory.User, 0, len(users))
+		for _, u := range users {
+			if directory.MatchesUserFieldFilters(u, q.FieldFilters) {
+				filtered = append(filtered, u)
+			}
+		}
+		users = filtered
 	}
 
 	sort.Slice(users, func(i, j int) bool {
