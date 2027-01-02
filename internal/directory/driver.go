@@ -15,18 +15,20 @@ import (
 )
 
 var (
-	ErrNotFound           = errors.New("directory object not found")
-	ErrAlreadyExists      = errors.New("directory object already exists")
-	ErrTLSRequired        = errors.New("TLS (LDAPS or StartTLS) is required for password operations")
-	ErrProtectedObject    = errors.New("operation forbidden on protected system object")
-	ErrDuplicatePOSIXID   = errors.New("POSIX uidNumber/gidNumber is already in use")
-	ErrInvalidCredentials = errors.New("invalid username or password")
-	ErrPasswordPolicy     = errors.New("password rejected by directory policy")
-	ErrUnsupported        = errors.New("operation unsupported by current directory driver")
-	ErrNotEmpty           = errors.New("organizational unit is not empty")
-	ErrInvalidAvatar      = errors.New("invalid avatar image")
-	ErrAvatarTooLarge     = errors.New("avatar exceeds maximum allowed size")
-	ErrInvalidEmail       = errors.New("invalid email address")
+	ErrNotFound            = errors.New("directory object not found")
+	ErrAlreadyExists       = errors.New("directory object already exists")
+	ErrTLSRequired         = errors.New("TLS (LDAPS or StartTLS) is required for password operations")
+	ErrProtectedObject     = errors.New("operation forbidden on protected system object")
+	ErrDuplicatePOSIXID    = errors.New("POSIX uidNumber/gidNumber is already in use")
+	ErrInvalidCredentials  = errors.New("invalid username or password")
+	ErrPasswordPolicy      = errors.New("password rejected by directory policy")
+	ErrUnsupported         = errors.New("operation unsupported by current directory driver")
+	ErrNotEmpty            = errors.New("organizational unit is not empty")
+	ErrInvalidAvatar       = errors.New("invalid avatar image")
+	ErrAvatarTooLarge      = errors.New("avatar exceeds maximum allowed size")
+	ErrInvalidEmail        = errors.New("invalid email address")
+	ErrInvalidInput        = errors.New("invalid directory input")
+	ErrConstraintViolation = errors.New("directory constraint violation")
 )
 
 type POSIXIDKind string
@@ -38,7 +40,48 @@ const (
 	ObjectScopeAll          = "all"
 	ObjectScopeOrganization = "organization"
 	ObjectScopeSystem       = "system"
+
+	GroupCategorySecurity     = "security"
+	GroupCategoryDistribution = "distribution"
+
+	GroupScopeGlobal       = "global"
+	GroupScopeDomainLocal  = "domain_local"
+	GroupScopeUniversal    = "universal"
+	GroupScopeBuiltinLocal = "builtin_local"
+
+	MemberTypeUser     = "user"
+	MemberTypeGroup    = "group"
+	MemberTypeComputer = "computer"
+	MemberTypeOther    = "other"
 )
+
+// NormalizeGroupCategory normalizes AD group category values to "security", "distribution", or "".
+func NormalizeGroupCategory(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case GroupCategorySecurity:
+		return GroupCategorySecurity
+	case GroupCategoryDistribution:
+		return GroupCategoryDistribution
+	default:
+		return ""
+	}
+}
+
+// NormalizeGroupScope normalizes AD group scope values to "global", "domain_local", "universal", "builtin_local", or "".
+func NormalizeGroupScope(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case GroupScopeGlobal:
+		return GroupScopeGlobal
+	case GroupScopeDomainLocal, "domainlocal", "domain-local":
+		return GroupScopeDomainLocal
+	case GroupScopeUniversal:
+		return GroupScopeUniversal
+	case GroupScopeBuiltinLocal, "builtin", "builtin-local":
+		return GroupScopeBuiltinLocal
+	default:
+		return ""
+	}
+}
 
 // NormalizeObjectScope normalizes user/group scope filter values to
 // "organization", "system", or "" (all objects).
@@ -84,6 +127,10 @@ type Capabilities struct {
 	SupportsMiddleName   bool     `json:"supports_middle_name"`
 	SupportsOtherMailbox bool     `json:"supports_other_mailbox"`
 	SupportsRoomNumber   bool     `json:"supports_room_number"`
+	SupportsADGroupTypes bool     `json:"supports_ad_group_types"`
+	SupportsNestedGroups bool     `json:"supports_nested_groups"`
+	SupportsPrimaryGroup bool     `json:"supports_primary_group"`
+	SupportsGroupMail    bool     `json:"supports_group_mail"`
 }
 
 // AuthIdentity represents the identity resolved during direct LDAP login.
@@ -100,15 +147,23 @@ type GroupRef struct {
 	ID               string `json:"id"`
 	Name             string `json:"name"`
 	Kind             string `json:"kind,omitempty"`
+	GroupCategory    string `json:"group_category,omitempty"`
+	GroupScope       string `json:"group_scope,omitempty"`
+	IsPrimary        bool   `json:"is_primary,omitempty"`
 	CanManageMembers *bool  `json:"can_manage_members,omitempty"`
 }
 
 type MemberRef struct {
-	DN          string `json:"dn"`
-	ID          string `json:"id"`
-	Username    string `json:"username"`
-	DisplayName string `json:"display_name"`
-	Email       string `json:"email,omitempty"`
+	DN            string `json:"dn"`
+	ID            string `json:"id"`
+	Username      string `json:"username"`
+	DisplayName   string `json:"display_name"`
+	Email         string `json:"email,omitempty"`
+	ObjectType    string `json:"object_type,omitempty"`
+	GroupCategory string `json:"group_category,omitempty"`
+	GroupScope    string `json:"group_scope,omitempty"`
+	IsPrimary     bool   `json:"is_primary,omitempty"`
+	IsInherited   bool   `json:"is_inherited,omitempty"`
 }
 
 type POSIXUser struct {
@@ -162,25 +217,35 @@ type User struct {
 	System             bool       `json:"system"`
 	HasAvatar          bool       `json:"has_avatar"`
 	AvatarETag         string     `json:"avatar_etag,omitempty"`
+	PrimaryGroupID     int64      `json:"primary_group_id,omitempty"`
+	PrimaryGroup       *GroupRef  `json:"primary_group,omitempty"`
 	Groups             []GroupRef `json:"groups,omitempty"`
 	POSIX              *POSIXUser `json:"posix,omitempty"`
 }
 
 type Group struct {
-	DN             string      `json:"dn"`
-	ID             string      `json:"id"`
-	Name           string      `json:"name"`
-	SAMAccountName string      `json:"sam_account_name,omitempty"`
-	Kind           string      `json:"kind"`
-	Description    string      `json:"description"`
-	OU             string      `json:"ou"`
-	GIDNumber      *int64      `json:"gid_number,omitempty"`
-	NISDomain      string      `json:"nis_domain,omitempty"`
-	ObjectSID      string      `json:"object_sid,omitempty"`
-	Protected      bool        `json:"protected"`
-	System         bool        `json:"system"`
-	MemberCount    int         `json:"member_count"`
-	Members        []MemberRef `json:"members,omitempty"`
+	DN                      string      `json:"dn"`
+	ID                      string      `json:"id"`
+	Name                    string      `json:"name"`
+	SAMAccountName          string      `json:"sam_account_name,omitempty"`
+	Kind                    string      `json:"kind"`
+	Description             string      `json:"description"`
+	Mail                    string      `json:"mail,omitempty"`
+	GroupCategory           string      `json:"group_category,omitempty"`
+	GroupScope              string      `json:"group_scope,omitempty"`
+	GroupTypeRaw            int32       `json:"group_type_raw,omitempty"`
+	OU                      string      `json:"ou"`
+	GIDNumber               *int64      `json:"gid_number,omitempty"`
+	NISDomain               string      `json:"nis_domain,omitempty"`
+	ObjectSID               string      `json:"object_sid,omitempty"`
+	Protected               bool        `json:"protected"`
+	System                  bool        `json:"system"`
+	MemberCount             int         `json:"member_count"`
+	Members                 []MemberRef `json:"members,omitempty"`
+	PrimaryMemberCount      int         `json:"primary_member_count,omitempty"`
+	PrimaryMembers          []MemberRef `json:"primary_members,omitempty"`
+	PrimaryMembersTruncated bool        `json:"primary_members_truncated,omitempty"`
+	MemberOf                []GroupRef  `json:"member_of,omitempty"`
 }
 
 type OUNode struct {
@@ -214,13 +279,15 @@ type UserQuery struct {
 }
 
 type GroupQuery struct {
-	Search   string
-	BaseOU   string
-	Kind     string // "", "ad_group", "groupOfNames", "posixGroup"
-	Scope    string // "", "all", "organization", "system"
-	Page     int
-	PageSize int
-	All      bool // when true, return all matching items without slicing
+	Search        string
+	BaseOU        string
+	Kind          string // "", "ad_group", "groupOfNames", "posixGroup"
+	Scope         string // "", "all", "organization", "system"
+	GroupCategory string // "", "security", "distribution"
+	GroupScope    string // "", "global", "domain_local", "universal", "builtin_local"
+	Page          int
+	PageSize      int
+	All           bool // when true, return all matching items without slicing
 }
 
 type CreateUserInput struct {
@@ -289,15 +356,21 @@ type UACUpdate struct {
 type CreateGroupInput struct {
 	Name              string `json:"name"`
 	Description       string `json:"description"`
+	Mail              string `json:"mail,omitempty"`
 	TargetOU          string `json:"target_ou"`
-	Kind              string `json:"kind,omitempty"` // OpenLDAP: "groupOfNames" | "posixGroup"; AD: "ad_group"
+	Kind              string `json:"kind,omitempty"`           // OpenLDAP: "groupOfNames" | "posixGroup"; AD: "ad_group"
+	GroupCategory     string `json:"group_category,omitempty"` // AD: "security" (default) | "distribution"
+	GroupScope        string `json:"group_scope,omitempty"`    // AD: "global" (default) | "domain_local" | "universal"
 	GIDNumber         *int64 `json:"gid_number,omitempty"`
 	AutoAllocatePOSIX bool   `json:"auto_allocate_posix"`
 }
 
 type UpdateGroupInput struct {
-	Description *string `json:"description,omitempty"`
-	GIDNumber   *int64  `json:"gid_number,omitempty"`
+	Description   *string `json:"description,omitempty"`
+	Mail          *string `json:"mail,omitempty"`
+	GroupCategory *string `json:"group_category,omitempty"`
+	GroupScope    *string `json:"group_scope,omitempty"`
+	GIDNumber     *int64  `json:"gid_number,omitempty"`
 }
 
 // DirectoryDriver abstracts Samba AD, OpenLDAP, and future directory backends (LLDAP, FreeIPA).
@@ -320,6 +393,7 @@ type DirectoryDriver interface {
 	GetUserAvatar(ctx context.Context, dn string) ([]byte, string, error)
 	SetUserAvatar(ctx context.Context, dn string, data []byte) error
 	DeleteUserAvatar(ctx context.Context, dn string) error
+	SetUserPrimaryGroup(ctx context.Context, userDN, groupDN string) error
 
 	ListGroups(ctx context.Context, q GroupQuery) (*PageResult[Group], error)
 	GetGroup(ctx context.Context, dn string) (*Group, error)
@@ -328,6 +402,7 @@ type DirectoryDriver interface {
 	DeleteGroup(ctx context.Context, dn string) error
 	AddGroupMember(ctx context.Context, groupDN, userDN string) error
 	RemoveGroupMember(ctx context.Context, groupDN, userDN string) error
+	ListEffectiveGroupMembers(ctx context.Context, groupDN string, page, pageSize int) (*PageResult[MemberRef], error)
 
 	ListOUTree(ctx context.Context, baseDN string) ([]OUNode, error)
 	CreateOU(ctx context.Context, parentDN, name, description string) (*OUNode, error)

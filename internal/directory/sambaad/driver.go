@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,6 +28,8 @@ type optionalUserSchemas struct {
 	telegram   directory.SchemaAttrSupport
 	roomNumber directory.SchemaAttrSupport
 }
+
+const maxInlinePrimaryMembers = 100
 
 var adUserBaseClasses = []string{"user", "organizationalPerson", "person", "top"}
 
@@ -64,6 +67,10 @@ func (d *Driver) Capabilities() directory.Capabilities {
 		SupportsMiddleName:   true,
 		SupportsOtherMailbox: true,
 		SupportsRoomNumber:   d.roomNumberSchema.Get().Supported,
+		SupportsADGroupTypes: true,
+		SupportsNestedGroups: true,
+		SupportsPrimaryGroup: true,
+		SupportsGroupMail:    true,
 	}
 }
 
@@ -309,7 +316,7 @@ func (d *Driver) userAttrs(schemas optionalUserSchemas) []string {
 		"dn", "cn", "sAMAccountName", "userPrincipalName", "displayName",
 		"givenName", "middleName", "sn", "mail", "otherMailbox", "telephoneNumber", "mobile", "title", "department",
 		"physicalDeliveryOfficeName", "company", "l", "gecos", "description", "userAccountControl", "msDS-User-Account-Control-Computed",
-		"lockoutTime", "pwdLastSet", "accountExpires", "objectSid", "memberOf",
+		"lockoutTime", "pwdLastSet", "accountExpires", "objectSid", "primaryGroupID", "memberOf",
 		"isCriticalSystemObject", "servicePrincipalName",
 	}
 	if schemas.roomNumber.Supported {
@@ -333,7 +340,7 @@ func (d *Driver) userAttrs(schemas optionalUserSchemas) []string {
 }
 
 func (d *Driver) groupAttrs() []string {
-	attrs := []string{"dn", "cn", "sAMAccountName", "description", "member", "objectSid", "isCriticalSystemObject", "groupType"}
+	attrs := []string{"dn", "cn", "sAMAccountName", "description", "mail", "member", "memberOf", "objectSid", "isCriticalSystemObject", "groupType"}
 	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 {
 		attrs = append(attrs, "gidNumber", "msSFU30NisDomain")
 	}
@@ -505,7 +512,77 @@ func (d *Driver) getUserOnConn(c *directory.Conn, dn string) (*directory.User, e
 		return nil, directory.ErrNotFound
 	}
 	u := d.entryToUser(res.Entries[0])
+	if u.PrimaryGroupID > 0 && u.ObjectSID != "" {
+		u.PrimaryGroup = d.resolvePrimaryGroupOnConn(c, u.ObjectSID, u.PrimaryGroupID)
+	}
+	if len(u.Groups) > 0 && len(u.Groups) <= 50 {
+		for i := range u.Groups {
+			d.enrichGroupRefOnConn(c, &u.Groups[i])
+		}
+	}
 	return &u, nil
+}
+
+func (d *Driver) resolvePrimaryGroupOnConn(c *directory.Conn, userSID string, primaryGroupID int64) *directory.GroupRef {
+	prefix := DomainSIDPrefix(userSID)
+	if prefix == "" || primaryGroupID <= 0 {
+		return nil
+	}
+	groupSID := prefix + "-" + strconv.FormatInt(primaryGroupID, 10)
+	req := ldap.NewSearchRequest(
+		d.cfg.LDAP.BaseDN,
+		ldap.ScopeWholeSubtree,
+		ldap.NeverDerefAliases,
+		1, 5, false,
+		"(&(objectClass=group)(objectSid="+ldap.EscapeFilter(groupSID)+"))",
+		[]string{"dn", "cn", "sAMAccountName", "groupType"},
+		nil,
+	)
+	res, err := c.Search(req)
+	if err != nil || len(res.Entries) == 0 {
+		return nil
+	}
+	e := res.Entries[0]
+	name := e.GetAttributeValue("cn")
+	if name == "" {
+		name = e.GetAttributeValue("sAMAccountName")
+	}
+	if name == "" {
+		name = directory.UnescapeFirstRDNValue(e.DN)
+	}
+	cat, scope, _ := DecodeGroupType(e.GetAttributeValue("groupType"))
+	return &directory.GroupRef{
+		DN:            e.DN,
+		ID:            directory.EncodeDN(e.DN),
+		Name:          name,
+		Kind:          "ad_group",
+		GroupCategory: cat,
+		GroupScope:    scope,
+		IsPrimary:     true,
+	}
+}
+
+func (d *Driver) enrichGroupRefOnConn(c *directory.Conn, ref *directory.GroupRef) {
+	req := ldap.NewSearchRequest(
+		ref.DN,
+		ldap.ScopeBaseObject,
+		ldap.NeverDerefAliases,
+		1, 5, false,
+		"(objectClass=group)",
+		[]string{"cn", "sAMAccountName", "groupType"},
+		nil,
+	)
+	res, err := c.Search(req)
+	if err != nil || len(res.Entries) != 1 {
+		return
+	}
+	e := res.Entries[0]
+	if cn := e.GetAttributeValue("cn"); cn != "" {
+		ref.Name = cn
+	} else if sam := e.GetAttributeValue("sAMAccountName"); sam != "" {
+		ref.Name = sam
+	}
+	ref.GroupCategory, ref.GroupScope, _ = DecodeGroupType(e.GetAttributeValue("groupType"))
 }
 
 func (d *Driver) CreateUser(ctx context.Context, in directory.CreateUserInput) (*directory.User, error) {
@@ -1236,6 +1313,151 @@ func (d *Driver) DeleteUserAvatar(ctx context.Context, dn string) error {
 	return nil
 }
 
+func (d *Driver) SetUserPrimaryGroup(ctx context.Context, userDN, groupDN string) error {
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+
+	ureq := ldap.NewSearchRequest(
+		userDN,
+		ldap.ScopeBaseObject,
+		ldap.NeverDerefAliases,
+		1, 10, false,
+		"(objectClass=user)",
+		[]string{"sAMAccountName", "objectSid", "primaryGroupID"},
+		nil,
+	)
+	ures, err := c.Search(ureq)
+	if err != nil {
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
+			return directory.ErrNotFound
+		}
+		return fmt.Errorf("lookup user %q: %w", userDN, err)
+	}
+	if len(ures.Entries) == 0 {
+		return directory.ErrNotFound
+	}
+	ue := ures.Entries[0]
+	userSID := DecodeObjectSID(ue.GetRawAttributeValue("objectSid"))
+	if d.guard.IsProtected(userDN, ue.GetAttributeValue("sAMAccountName"), userSID) {
+		return directory.ErrProtectedObject
+	}
+	curPrimaryID, _ := strconv.ParseInt(ue.GetAttributeValue("primaryGroupID"), 10, 64)
+
+	greq := ldap.NewSearchRequest(
+		groupDN,
+		ldap.ScopeBaseObject,
+		ldap.NeverDerefAliases,
+		1, 10, false,
+		"(objectClass=group)",
+		[]string{"cn", "sAMAccountName", "objectSid", "groupType", "member"},
+		nil,
+	)
+	gres, err := c.Search(greq)
+	if err != nil {
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
+			return directory.ErrNotFound
+		}
+		return fmt.Errorf("lookup target primary group %q: %w", groupDN, err)
+	}
+	if len(gres.Entries) == 0 {
+		return directory.ErrNotFound
+	}
+	ge := gres.Entries[0]
+	cat, scope, _ := DecodeGroupType(ge.GetAttributeValue("groupType"))
+	if cat != directory.GroupCategorySecurity || (scope != directory.GroupScopeGlobal && scope != directory.GroupScopeUniversal) {
+		return fmt.Errorf("%w: primary group must be a Global or Universal Security group", directory.ErrConstraintViolation)
+	}
+
+	groupSID := DecodeObjectSID(ge.GetRawAttributeValue("objectSid"))
+	targetRID, ok := SIDRID(groupSID)
+	if !ok || targetRID <= 0 {
+		return fmt.Errorf("%w: target group does not have a valid domain SID", directory.ErrConstraintViolation)
+	}
+	if userPrefix, groupPrefix := DomainSIDPrefix(userSID), DomainSIDPrefix(groupSID); userPrefix != "" && groupPrefix != "" && !strings.EqualFold(userPrefix, groupPrefix) {
+		return fmt.Errorf("%w: target primary group must belong to the same domain as the user", directory.ErrConstraintViolation)
+	}
+	if curPrimaryID == targetRID {
+		return nil
+	}
+
+	alreadyMember := slices.ContainsFunc(ge.GetAttributeValues("member"), func(m string) bool {
+		return strings.EqualFold(m, userDN)
+	})
+	addedMember := false
+	if !alreadyMember {
+		addMod := ldap.NewModifyRequest(groupDN, nil)
+		addMod.Add("member", []string{userDN})
+		if err := c.Modify(addMod); err != nil && !ldap.IsErrorWithCode(err, ldap.LDAPResultAttributeOrValueExists) {
+			return wrapADConstraintError("add user to target primary group", err)
+		}
+		addedMember = true
+	}
+
+	pgMod := ldap.NewModifyRequest(userDN, nil)
+	pgMod.Replace("primaryGroupID", []string{strconv.FormatInt(targetRID, 10)})
+	if err := c.Modify(pgMod); err != nil {
+		if addedMember {
+			rbMod := ldap.NewModifyRequest(groupDN, nil)
+			rbMod.Delete("member", []string{userDN})
+			_ = c.Modify(rbMod)
+		}
+		return wrapADConstraintError("update primaryGroupID", err)
+	}
+	return nil
+}
+
+func wrapADConstraintError(op string, err error) error {
+	if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
+		return directory.ErrNotFound
+	}
+	if ldap.IsErrorWithCode(err, ldap.LDAPResultUnwillingToPerform) || ldap.IsErrorWithCode(err, ldap.LDAPResultConstraintViolation) {
+		if detail := directory.ExtractLDAPDiagnostic(err); detail != "" {
+			return fmt.Errorf("%w: %s (%s)", directory.ErrConstraintViolation, op, detail)
+		}
+		return fmt.Errorf("%w: %s", directory.ErrConstraintViolation, op)
+	}
+	return fmt.Errorf("%s: %w", op, err)
+}
+
+func classifyADMemberType(classes []string) string {
+	hasGroup := false
+	hasUser := false
+	for _, oc := range classes {
+		switch strings.ToLower(oc) {
+		case "computer":
+			return directory.MemberTypeComputer
+		case "group":
+			hasGroup = true
+		case "user", "person":
+			hasUser = true
+		}
+	}
+	switch {
+	case hasGroup:
+		return directory.MemberTypeGroup
+	case hasUser:
+		return directory.MemberTypeUser
+	default:
+		return directory.MemberTypeOther
+	}
+}
+
+func memberTypeSortOrder(objectType string) int {
+	switch objectType {
+	case directory.MemberTypeGroup:
+		return 0
+	case directory.MemberTypeUser:
+		return 1
+	case directory.MemberTypeComputer:
+		return 2
+	default:
+		return 3
+	}
+}
+
 func (d *Driver) ListGroups(ctx context.Context, q directory.GroupQuery) (*directory.PageResult[directory.Group], error) {
 	c, err := d.cm.DialService(ctx)
 	if err != nil {
@@ -1251,7 +1473,7 @@ func (d *Driver) ListGroups(ctx context.Context, q directory.GroupQuery) (*direc
 	filter := "(&(objectClass=group)"
 	if s := strings.TrimSpace(q.Search); s != "" {
 		esc := ldap.EscapeFilter(s)
-		filter += fmt.Sprintf("(|(cn=*%s*)(sAMAccountName=*%s*)(description=*%s*))", esc, esc, esc)
+		filter += fmt.Sprintf("(|(cn=*%s*)(sAMAccountName=*%s*)(description=*%s*)(mail=*%s*))", esc, esc, esc, esc)
 	}
 	filter += ")"
 
@@ -1264,10 +1486,19 @@ func (d *Driver) ListGroups(ctx context.Context, q directory.GroupQuery) (*direc
 		return nil, fmt.Errorf("list groups: %w", err)
 	}
 
+	wantCat := directory.NormalizeGroupCategory(q.GroupCategory)
+	wantScope := directory.NormalizeGroupScope(q.GroupScope)
+
 	groups := make([]directory.Group, 0, len(entries))
 	for _, e := range entries {
 		g := d.entryToGroup(e, false)
 		if !directory.MatchesObjectScope(q.Scope, g.System) {
+			continue
+		}
+		if wantCat != "" && g.GroupCategory != wantCat {
+			continue
+		}
+		if wantScope != "" && g.GroupScope != wantScope {
 			continue
 		}
 		groups = append(groups, g)
@@ -1313,19 +1544,23 @@ func (d *Driver) getGroupOnConn(c *directory.Conn, dn string, enrichMembers bool
 		return &g, nil
 	}
 
-	// Enrich member references with sAMAccountName/displayName/mail.
+	// Enrich member references with objectClass, sAMAccountName, displayName, mail, and groupType.
 	memberList := res.Entries[0].GetAttributeValues("member")
 	g.Members = make([]directory.MemberRef, 0, len(memberList))
 	for _, mdn := range memberList {
 		ref := directory.MemberRef{
 			DN:          mdn,
 			ID:          directory.EncodeDN(mdn),
-			Username:    directory.FirstRDNValue(mdn),
-			DisplayName: directory.FirstRDNValue(mdn),
+			Username:    directory.UnescapeFirstRDNValue(mdn),
+			DisplayName: directory.UnescapeFirstRDNValue(mdn),
+			ObjectType:  directory.MemberTypeUser,
 		}
-		mreq := ldap.NewSearchRequest(mdn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 5, false, "(objectClass=*)", []string{"sAMAccountName", "displayName", "cn", "mail"}, nil)
+		mreq := ldap.NewSearchRequest(mdn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 5, false, "(objectClass=*)", []string{"objectClass", "sAMAccountName", "displayName", "cn", "mail", "groupType"}, nil)
 		if mres, err := c.Search(mreq); err == nil && len(mres.Entries) == 1 {
 			me := mres.Entries[0]
+			if classes := me.GetAttributeValues("objectClass"); len(classes) > 0 {
+				ref.ObjectType = classifyADMemberType(classes)
+			}
 			if sam := me.GetAttributeValue("sAMAccountName"); sam != "" {
 				ref.Username = sam
 			}
@@ -1335,10 +1570,94 @@ func (d *Driver) getGroupOnConn(c *directory.Conn, dn string, enrichMembers bool
 				ref.DisplayName = cn
 			}
 			ref.Email = me.GetAttributeValue("mail")
+			if ref.ObjectType == directory.MemberTypeGroup {
+				ref.GroupCategory, ref.GroupScope, _ = DecodeGroupType(me.GetAttributeValue("groupType"))
+			}
 		}
 		g.Members = append(g.Members, ref)
 	}
+	sort.Slice(g.Members, func(i, j int) bool {
+		oi, oj := memberTypeSortOrder(g.Members[i].ObjectType), memberTypeSortOrder(g.Members[j].ObjectType)
+		if oi != oj {
+			return oi < oj
+		}
+		return strings.ToLower(g.Members[i].Username) < strings.ToLower(g.Members[j].Username)
+	})
 	g.MemberCount = len(g.Members)
+
+	// Enrich primary-group members (accounts whose primaryGroupID == this group's RID).
+	if g.ObjectSID != "" && g.GroupCategory == directory.GroupCategorySecurity &&
+		g.GroupScope != directory.GroupScopeDomainLocal && g.GroupScope != directory.GroupScopeBuiltinLocal {
+		if rid, ok := SIDRID(g.ObjectSID); ok && rid > 0 {
+			preq := ldap.NewSearchRequest(
+				d.cfg.LDAP.BaseDN,
+				ldap.ScopeWholeSubtree,
+				ldap.NeverDerefAliases,
+				0, 10, false,
+				"(&(objectClass=user)(primaryGroupID="+strconv.FormatInt(rid, 10)+"))",
+				[]string{"dn", "objectClass", "sAMAccountName", "displayName", "cn", "mail"},
+				nil,
+			)
+			if pentries, err := d.cm.SearchPaged(c, preq); err == nil && len(pentries) > 0 {
+				primaries := make([]directory.MemberRef, 0, len(pentries))
+				for _, pe := range pentries {
+					uname := pe.GetAttributeValue("sAMAccountName")
+					if uname == "" {
+						uname = directory.UnescapeFirstRDNValue(pe.DN)
+					}
+					disp := pe.GetAttributeValue("displayName")
+					if disp == "" {
+						disp = pe.GetAttributeValue("cn")
+					}
+					if disp == "" {
+						disp = uname
+					}
+					objType := classifyADMemberType(pe.GetAttributeValues("objectClass"))
+					if objType == directory.MemberTypeOther {
+						objType = directory.MemberTypeUser
+					}
+					primaries = append(primaries, directory.MemberRef{
+						DN:          pe.DN,
+						ID:          directory.EncodeDN(pe.DN),
+						Username:    uname,
+						DisplayName: disp,
+						Email:       pe.GetAttributeValue("mail"),
+						ObjectType:  objType,
+						IsPrimary:   true,
+					})
+				}
+				sort.Slice(primaries, func(i, j int) bool {
+					return strings.ToLower(primaries[i].Username) < strings.ToLower(primaries[j].Username)
+				})
+				g.PrimaryMemberCount = len(primaries)
+				if len(primaries) > maxInlinePrimaryMembers {
+					g.PrimaryMembers = primaries[:maxInlinePrimaryMembers]
+					g.PrimaryMembersTruncated = true
+				} else {
+					g.PrimaryMembers = primaries
+				}
+			}
+		}
+	}
+
+	// Enrich parent groups (AD memberOf).
+	parentList := res.Entries[0].GetAttributeValues("memberOf")
+	if len(parentList) > 0 {
+		g.MemberOf = make([]directory.GroupRef, 0, len(parentList))
+		for _, pdn := range parentList {
+			pref := directory.GroupRef{
+				DN:   pdn,
+				ID:   directory.EncodeDN(pdn),
+				Name: directory.UnescapeFirstRDNValue(pdn),
+				Kind: "ad_group",
+			}
+			d.enrichGroupRefOnConn(c, &pref)
+			g.MemberOf = append(g.MemberOf, pref)
+		}
+		sort.Slice(g.MemberOf, func(i, j int) bool {
+			return strings.ToLower(g.MemberOf[i].Name) < strings.ToLower(g.MemberOf[j].Name)
+		})
+	}
 	return &g, nil
 }
 
@@ -1346,6 +1665,13 @@ func (d *Driver) CreateGroup(ctx context.Context, in directory.CreateGroupInput)
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
 		return nil, errors.New("group name is required")
+	}
+	if err := directory.ValidateEmail(in.Mail); err != nil {
+		return nil, err
+	}
+	groupTypeVal, err := EncodeGroupType(in.GroupCategory, in.GroupScope)
+	if err != nil {
+		return nil, err
 	}
 	targetOU := strings.TrimSpace(in.TargetOU)
 	if targetOU == "" {
@@ -1394,8 +1720,12 @@ func (d *Driver) CreateGroup(ctx context.Context, in directory.CreateGroupInput)
 	addReq.Attribute("objectClass", []string{"top", "group"})
 	addReq.Attribute("cn", []string{name})
 	addReq.Attribute("sAMAccountName", []string{name})
+	addReq.Attribute("groupType", []string{strconv.FormatInt(int64(groupTypeVal), 10)})
 	if desc := strings.TrimSpace(in.Description); desc != "" {
 		addReq.Attribute("description", []string{desc})
+	}
+	if mailAddr := strings.TrimSpace(in.Mail); mailAddr != "" {
+		addReq.Attribute("mail", []string{mailAddr})
 	}
 	if gidNumber != nil {
 		addReq.Attribute("gidNumber", []string{strconv.FormatInt(*gidNumber, 10)})
@@ -1414,11 +1744,78 @@ func (d *Driver) CreateGroup(ctx context.Context, in directory.CreateGroupInput)
 }
 
 func (d *Driver) UpdateGroup(ctx context.Context, dn string, in directory.UpdateGroupInput) (*directory.Group, error) {
+	if in.Mail != nil {
+		if err := directory.ValidateEmail(*in.Mail); err != nil {
+			return nil, err
+		}
+	}
+
 	c, err := d.cm.DialService(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer c.Close()
+
+	curGroup, err := d.getGroupOnConn(c, dn, false)
+	if err != nil {
+		return nil, err
+	}
+	if curGroup.Protected {
+		return nil, directory.ErrProtectedObject
+	}
+
+	var groupTypeSteps []int32
+	if in.GroupCategory != nil || in.GroupScope != nil {
+		if (curGroup.GroupTypeRaw & GroupTypeBuiltinLocal) != 0 {
+			return nil, directory.ErrProtectedObject
+		}
+		curCat := curGroup.GroupCategory
+		if curCat == "" {
+			curCat = directory.GroupCategorySecurity
+		}
+		curScope := curGroup.GroupScope
+		if curScope == "" {
+			curScope = directory.GroupScopeGlobal
+		}
+		newCat := curCat
+		if in.GroupCategory != nil {
+			newCat = *in.GroupCategory
+		}
+		newScope := curScope
+		if in.GroupScope != nil {
+			newScope = *in.GroupScope
+		}
+
+		finalGT, err := EncodeGroupType(newCat, newScope)
+		if err != nil {
+			return nil, err
+		}
+		normNewCat := directory.NormalizeGroupCategory(newCat)
+		if normNewCat == "" {
+			normNewCat = directory.GroupCategorySecurity
+		}
+		normNewScope := directory.NormalizeGroupScope(newScope)
+		if normNewScope == "" {
+			normNewScope = directory.GroupScopeGlobal
+		}
+		if err := ValidateGroupScopeTransition(curScope, normNewScope); err != nil {
+			return nil, err
+		}
+
+		scopeChanged := normNewScope != curScope
+		catChanged := normNewCat != curCat
+		switch {
+		case scopeChanged && catChanged:
+			// Active Directory / Samba AD may reject changing scope and category in one Modify call.
+			step1GT, err := EncodeGroupType(curCat, normNewScope)
+			if err != nil {
+				return nil, err
+			}
+			groupTypeSteps = []int32{step1GT, finalGT}
+		case scopeChanged || catChanged:
+			groupTypeSteps = []int32{finalGT}
+		}
+	}
 
 	mod := ldap.NewModifyRequest(dn, nil)
 	changes := 0
@@ -1428,6 +1825,14 @@ func (d *Driver) UpdateGroup(ctx context.Context, dn string, in directory.Update
 			mod.Replace("description", []string{})
 		} else {
 			mod.Replace("description", []string{v})
+		}
+	}
+	if in.Mail != nil {
+		changes++
+		if v := strings.TrimSpace(*in.Mail); v == "" {
+			mod.Replace("mail", []string{})
+		} else {
+			mod.Replace("mail", []string{v})
 		}
 	}
 	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 && in.GIDNumber != nil {
@@ -1447,10 +1852,14 @@ func (d *Driver) UpdateGroup(ctx context.Context, dn string, in directory.Update
 	}
 	if changes > 0 {
 		if err := c.Modify(mod); err != nil {
-			if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
-				return nil, directory.ErrNotFound
-			}
-			return nil, fmt.Errorf("update group: %w", err)
+			return nil, wrapADConstraintError("update group", err)
+		}
+	}
+	for _, gt := range groupTypeSteps {
+		gtMod := ldap.NewModifyRequest(dn, nil)
+		gtMod.Replace("groupType", []string{strconv.FormatInt(int64(gt), 10)})
+		if err := c.Modify(gtMod); err != nil {
+			return nil, wrapADConstraintError("update groupType", err)
 		}
 	}
 	return d.getGroupOnConn(c, dn, true)
@@ -1474,17 +1883,61 @@ func (d *Driver) DeleteGroup(ctx context.Context, dn string) error {
 		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
 			return directory.ErrNotFound
 		}
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultUnwillingToPerform) || ldap.IsErrorWithCode(err, ldap.LDAPResultConstraintViolation) {
+			if rid, ok := SIDRID(g.ObjectSID); ok && rid > 0 {
+				preq := ldap.NewSearchRequest(
+					d.cfg.LDAP.BaseDN,
+					ldap.ScopeWholeSubtree,
+					ldap.NeverDerefAliases,
+					1, 5, false,
+					"(&(objectClass=user)(primaryGroupID="+strconv.FormatInt(rid, 10)+"))",
+					[]string{"dn"},
+					nil,
+				)
+				if pres, perr := c.Search(preq); perr == nil && len(pres.Entries) > 0 {
+					return fmt.Errorf("%w: cannot delete group because one or more accounts use it as their primary group", directory.ErrConstraintViolation)
+				}
+			}
+			return wrapADConstraintError("delete group", err)
+		}
 		return fmt.Errorf("delete group: %w", err)
 	}
 	return nil
 }
 
 func (d *Driver) AddGroupMember(ctx context.Context, groupDN, userDN string) error {
+	if strings.EqualFold(strings.TrimSpace(groupDN), strings.TrimSpace(userDN)) {
+		return fmt.Errorf("%w: a group cannot be a member of itself", directory.ErrConstraintViolation)
+	}
+
 	c, err := d.cm.DialService(ctx)
 	if err != nil {
 		return err
 	}
 	defer c.Close()
+
+	// When adding a nested group, verify AD scope compatibility and guard against circular nesting.
+	mreq := ldap.NewSearchRequest(
+		userDN,
+		ldap.ScopeBaseObject,
+		ldap.NeverDerefAliases,
+		1, 5, false,
+		"(objectClass=*)",
+		[]string{"objectClass", "groupType"},
+		nil,
+	)
+	if mres, merr := c.Search(mreq); merr == nil && len(mres.Entries) == 1 &&
+		classifyADMemberType(mres.Entries[0].GetAttributeValues("objectClass")) == directory.MemberTypeGroup {
+		_, childScope, _ := DecodeGroupType(mres.Entries[0].GetAttributeValue("groupType"))
+		if parent, gerr := d.getGroupOnConn(c, groupDN, false); gerr == nil {
+			if err := ValidateGroupNesting(parent.GroupScope, childScope); err != nil {
+				return err
+			}
+		}
+		if d.hasGroupAncestorOnConn(c, groupDN, userDN) {
+			return fmt.Errorf("%w: circular group nesting detected", directory.ErrConstraintViolation)
+		}
+	}
 
 	mod := ldap.NewModifyRequest(groupDN, nil)
 	mod.Add("member", []string{userDN})
@@ -1492,12 +1945,49 @@ func (d *Driver) AddGroupMember(ctx context.Context, groupDN, userDN string) err
 		if ldap.IsErrorWithCode(err, ldap.LDAPResultAttributeOrValueExists) {
 			return nil
 		}
-		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
-			return directory.ErrNotFound
-		}
-		return fmt.Errorf("add member: %w", err)
+		return wrapADConstraintError("add member", err)
 	}
 	return nil
+}
+
+// hasGroupAncestorOnConn checks via bounded BFS over memberOf whether targetAncestorDN
+// is already an ancestor of startGroupDN (meaning adding targetAncestorDN into startGroupDN
+// would form a cycle).
+func (d *Driver) hasGroupAncestorOnConn(c *directory.Conn, startGroupDN, targetAncestorDN string) bool {
+	targetLower := strings.ToLower(strings.TrimSpace(targetAncestorDN))
+	visited := map[string]bool{strings.ToLower(strings.TrimSpace(startGroupDN)): true}
+	queue := []string{startGroupDN}
+	const maxVisited = 64
+
+	for len(queue) > 0 && len(visited) <= maxVisited {
+		cur := queue[0]
+		queue = queue[1:]
+
+		req := ldap.NewSearchRequest(
+			cur,
+			ldap.ScopeBaseObject,
+			ldap.NeverDerefAliases,
+			1, 5, false,
+			"(objectClass=group)",
+			[]string{"memberOf"},
+			nil,
+		)
+		res, err := c.Search(req)
+		if err != nil || len(res.Entries) == 0 {
+			continue
+		}
+		for _, parentDN := range res.Entries[0].GetAttributeValues("memberOf") {
+			pl := strings.ToLower(strings.TrimSpace(parentDN))
+			if pl == targetLower {
+				return true
+			}
+			if !visited[pl] {
+				visited[pl] = true
+				queue = append(queue, parentDN)
+			}
+		}
+	}
+	return false
 }
 
 func (d *Driver) RemoveGroupMember(ctx context.Context, groupDN, userDN string) error {
@@ -1513,12 +2003,149 @@ func (d *Driver) RemoveGroupMember(ctx context.Context, groupDN, userDN string) 
 		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchAttribute) {
 			return nil
 		}
-		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
-			return directory.ErrNotFound
-		}
-		return fmt.Errorf("remove member: %w", err)
+		return wrapADConstraintError("remove member", err)
 	}
 	return nil
+}
+
+func (d *Driver) ListEffectiveGroupMembers(ctx context.Context, groupDN string, page, pageSize int) (*directory.PageResult[directory.MemberRef], error) {
+	c, err := d.cm.DialService(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+
+	greq := ldap.NewSearchRequest(
+		groupDN,
+		ldap.ScopeBaseObject,
+		ldap.NeverDerefAliases,
+		1, 10, false,
+		"(objectClass=group)",
+		[]string{"dn", "objectSid", "groupType", "member"},
+		nil,
+	)
+	gres, err := c.Search(greq)
+	if err != nil {
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
+			return nil, directory.ErrNotFound
+		}
+		return nil, fmt.Errorf("get group %q: %w", groupDN, err)
+	}
+	if len(gres.Entries) == 0 {
+		return nil, directory.ErrNotFound
+	}
+	ge := gres.Entries[0]
+
+	directMembers := make(map[string]bool)
+	for _, m := range ge.GetAttributeValues("member") {
+		directMembers[strings.ToLower(m)] = true
+	}
+
+	var targetRID int64
+	ridSet := make(map[int64]bool)
+	addGroupRID := func(rawSID []byte, groupTypeRaw string) int64 {
+		cat, scope, _ := DecodeGroupType(groupTypeRaw)
+		if cat != directory.GroupCategorySecurity ||
+			scope == directory.GroupScopeDomainLocal || scope == directory.GroupScopeBuiltinLocal {
+			return 0
+		}
+		rid, ok := SIDRID(DecodeObjectSID(rawSID))
+		if !ok || rid <= 0 {
+			return 0
+		}
+		ridSet[rid] = true
+		return rid
+	}
+	targetRID = addGroupRID(ge.GetRawAttributeValue("objectSid"), ge.GetAttributeValue("groupType"))
+
+	// Collect nested child groups so users whose primaryGroupID points to a nested child group are also included.
+	escGroupDN := ldap.EscapeFilter(groupDN)
+	childReq := ldap.NewSearchRequest(
+		d.cfg.LDAP.BaseDN,
+		ldap.ScopeWholeSubtree,
+		ldap.NeverDerefAliases,
+		0, 15, false,
+		"(&(objectClass=group)(memberOf:1.2.840.113556.1.4.1941:="+escGroupDN+"))",
+		[]string{"dn", "objectSid", "groupType"},
+		nil,
+	)
+	if childGroups, cerr := d.cm.SearchPaged(c, childReq); cerr == nil {
+		for _, cg := range childGroups {
+			addGroupRID(cg.GetRawAttributeValue("objectSid"), cg.GetAttributeValue("groupType"))
+		}
+	}
+
+	var orClauses strings.Builder
+	orClauses.WriteString("(memberOf:1.2.840.113556.1.4.1941:=")
+	orClauses.WriteString(escGroupDN)
+	orClauses.WriteByte(')')
+	if len(ridSet) > 0 {
+		rids := make([]int64, 0, len(ridSet))
+		for rid := range ridSet {
+			rids = append(rids, rid)
+		}
+		slices.Sort(rids)
+		for _, rid := range rids {
+			orClauses.WriteString("(primaryGroupID=")
+			orClauses.WriteString(strconv.FormatInt(rid, 10))
+			orClauses.WriteByte(')')
+		}
+	}
+
+	filter := "(&(objectClass=user)(!(objectClass=computer))(|" + orClauses.String() + "))"
+	ureq := ldap.NewSearchRequest(
+		d.cfg.LDAP.BaseDN,
+		ldap.ScopeWholeSubtree,
+		ldap.NeverDerefAliases,
+		0, 20, false,
+		filter,
+		[]string{"dn", "sAMAccountName", "displayName", "cn", "mail", "primaryGroupID"},
+		nil,
+	)
+	entries, err := d.cm.SearchPaged(c, ureq)
+	if err != nil {
+		return nil, fmt.Errorf("list effective group members: %w", err)
+	}
+
+	seen := make(map[string]bool, len(entries))
+	members := make([]directory.MemberRef, 0, len(entries))
+	for _, ue := range entries {
+		dnKey := strings.ToLower(ue.DN)
+		if seen[dnKey] {
+			continue
+		}
+		seen[dnKey] = true
+
+		uname := ue.GetAttributeValue("sAMAccountName")
+		if uname == "" {
+			uname = directory.UnescapeFirstRDNValue(ue.DN)
+		}
+		disp := ue.GetAttributeValue("displayName")
+		if disp == "" {
+			disp = ue.GetAttributeValue("cn")
+		}
+		if disp == "" {
+			disp = uname
+		}
+		uPrimaryRID, _ := strconv.ParseInt(ue.GetAttributeValue("primaryGroupID"), 10, 64)
+		isPrimary := targetRID > 0 && uPrimaryRID == targetRID
+		isDirect := directMembers[dnKey] || isPrimary
+
+		members = append(members, directory.MemberRef{
+			DN:          ue.DN,
+			ID:          directory.EncodeDN(ue.DN),
+			Username:    uname,
+			DisplayName: disp,
+			Email:       ue.GetAttributeValue("mail"),
+			ObjectType:  directory.MemberTypeUser,
+			IsPrimary:   isPrimary,
+			IsInherited: !isDirect,
+		})
+	}
+	sort.Slice(members, func(i, j int) bool {
+		return strings.ToLower(members[i].Username) < strings.ToLower(members[j].Username)
+	})
+	return directory.Paginate(members, page, pageSize), nil
 }
 
 func (d *Driver) ListOUTree(ctx context.Context, baseDN string) ([]directory.OUNode, error) {
@@ -1733,6 +2360,7 @@ func (d *Driver) entryToUser(e *ldap.Entry) directory.User {
 	})
 
 	rawAvatar := e.GetRawAttributeValue("thumbnailPhoto")
+	primaryGroupID, _ := strconv.ParseInt(e.GetAttributeValue("primaryGroupID"), 10, 64)
 	u := directory.User{
 		DN:                 e.DN,
 		ID:                 directory.EncodeDN(e.DN),
@@ -1766,6 +2394,7 @@ func (d *Driver) entryToUser(e *ldap.Entry) directory.User {
 		System:             IsSystemADUser(e.DN, username, sid, e.GetAttributeValue("isCriticalSystemObject"), e.GetAttributeValues("servicePrincipalName"), d.cfg.LDAP.BaseDN),
 		HasAvatar:          len(rawAvatar) > 0,
 		AvatarETag:         directory.AvatarETag(rawAvatar),
+		PrimaryGroupID:     primaryGroupID,
 		Groups:             groups,
 	}
 
@@ -1798,6 +2427,8 @@ func (d *Driver) entryToGroup(e *ldap.Entry, _ bool) directory.Group {
 	if name == "" {
 		name = sam
 	}
+	groupTypeRawStr := e.GetAttributeValue("groupType")
+	cat, scope, rawGT := DecodeGroupType(groupTypeRawStr)
 	g := directory.Group{
 		DN:             e.DN,
 		ID:             directory.EncodeDN(e.DN),
@@ -1805,10 +2436,14 @@ func (d *Driver) entryToGroup(e *ldap.Entry, _ bool) directory.Group {
 		SAMAccountName: sam,
 		Kind:           "ad_group",
 		Description:    e.GetAttributeValue("description"),
+		Mail:           e.GetAttributeValue("mail"),
+		GroupCategory:  cat,
+		GroupScope:     scope,
+		GroupTypeRaw:   rawGT,
 		OU:             directory.ParentDN(e.DN),
 		ObjectSID:      sid,
 		Protected:      d.guard.IsProtected(e.DN, name, sid) || d.guard.IsProtected(e.DN, sam, sid),
-		System:         IsSystemADGroup(e.DN, name, sam, sid, e.GetAttributeValue("isCriticalSystemObject"), e.GetAttributeValue("groupType"), d.cfg.LDAP.BaseDN),
+		System:         IsSystemADGroup(e.DN, name, sam, sid, e.GetAttributeValue("isCriticalSystemObject"), groupTypeRawStr, d.cfg.LDAP.BaseDN),
 		MemberCount:    len(e.GetAttributeValues("member")),
 	}
 	if d.cfg.POSIX.Mode == config.POSIXModeRFC2307 {

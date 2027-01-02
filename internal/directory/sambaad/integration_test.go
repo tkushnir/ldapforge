@@ -469,6 +469,105 @@ func TestSambaADLiveIntegration(t *testing.T) {
 		t.Fatalf("RemoveGroupMember failed: %v", err)
 	}
 
+	// Advanced AD group management: groupType (category/scope + conversions), mail, nested groups, effective members, primaryGroupID.
+	distGrp, err := drv.CreateGroup(ctx, directory.CreateGroupInput{
+		Name:          "IntTestDistUniversal",
+		Description:   "Universal distribution list",
+		Mail:          "inttest-dist@lab.local",
+		TargetOU:      "OU=Groups,DC=lab,DC=local",
+		GroupCategory: directory.GroupCategoryDistribution,
+		GroupScope:    directory.GroupScopeUniversal,
+	})
+	if err != nil {
+		t.Fatalf("CreateGroup(Universal Distribution) failed: %v", err)
+	}
+	defer func() { _ = drv.DeleteGroup(ctx, distGrp.DN) }()
+	if distGrp.GroupCategory != directory.GroupCategoryDistribution || distGrp.GroupScope != directory.GroupScopeUniversal || distGrp.Mail != "inttest-dist@lab.local" {
+		t.Fatalf("expected Universal Distribution group with mail, got %+v", distGrp)
+	}
+
+	// Filter ListGroups by category and group_scope.
+	distList, err := drv.ListGroups(ctx, directory.GroupQuery{
+		BaseOU:        "OU=Groups,DC=lab,DC=local",
+		GroupCategory: directory.GroupCategoryDistribution,
+		GroupScope:    directory.GroupScopeUniversal,
+		Search:        "inttest-dist",
+		All:           true,
+	})
+	if err != nil || distList.Total != 1 || distList.Items[0].DN != distGrp.DN {
+		t.Fatalf("ListGroups(distribution+universal+mail) unexpected: %+v (err=%v)", distList, err)
+	}
+
+	// Convert Universal Distribution -> Domain Local Security (two-step scope + category update on Samba AD).
+	secCat := directory.GroupCategorySecurity
+	dlScope := directory.GroupScopeDomainLocal
+	parentDL, err := drv.UpdateGroup(ctx, distGrp.DN, directory.UpdateGroupInput{
+		GroupCategory: &secCat,
+		GroupScope:    &dlScope,
+	})
+	if err != nil || parentDL.GroupCategory != directory.GroupCategorySecurity || parentDL.GroupScope != directory.GroupScopeDomainLocal {
+		t.Fatalf("UpdateGroup(Universal Dist -> Domain Local Sec) failed: g=%+v err=%v", parentDL, err)
+	}
+
+	// Direct Global -> Domain Local must be rejected with ErrConstraintViolation.
+	if _, err := drv.UpdateGroup(ctx, grp.DN, directory.UpdateGroupInput{GroupScope: &dlScope}); !errors.Is(err, directory.ErrConstraintViolation) {
+		t.Fatalf("expected ErrConstraintViolation converting Global -> Domain Local directly, got %v", err)
+	}
+
+	// Nested groups: Global Security (grp) inside Domain Local Security (parentDL) succeeds; reverse fails.
+	if err := drv.AddGroupMember(ctx, grp.DN, parentDL.DN); !errors.Is(err, directory.ErrConstraintViolation) {
+		t.Fatalf("expected ErrConstraintViolation nesting Domain Local inside Global, got %v", err)
+	}
+	if err := drv.AddGroupMember(ctx, grp.DN, created.DN); err != nil {
+		t.Fatalf("AddGroupMember(user -> child Global group) failed: %v", err)
+	}
+	if err := drv.AddGroupMember(ctx, parentDL.DN, grp.DN); err != nil {
+		t.Fatalf("AddGroupMember(Global -> Domain Local) failed: %v", err)
+	}
+	parentFull, err := drv.GetGroup(ctx, parentDL.DN)
+	if err != nil || len(parentFull.Members) != 1 || parentFull.Members[0].ObjectType != directory.MemberTypeGroup || !strings.EqualFold(parentFull.Members[0].DN, grp.DN) {
+		t.Fatalf("expected parentDL to list grp as nested group member, got %+v (err=%v)", parentFull, err)
+	}
+	childFull, err := drv.GetGroup(ctx, grp.DN)
+	if err != nil || len(childFull.MemberOf) == 0 || !strings.EqualFold(childFull.MemberOf[0].DN, parentDL.DN) {
+		t.Fatalf("expected child grp MemberOf to include parentDL, got %+v (err=%v)", childFull, err)
+	}
+	effMembers, err := drv.ListEffectiveGroupMembers(ctx, parentDL.DN, 1, 50)
+	if err != nil || effMembers.Total != 1 || !strings.EqualFold(effMembers.Items[0].DN, created.DN) || !effMembers.Items[0].IsInherited {
+		t.Fatalf("expected effective members of parentDL to include inherited user %s, got %+v (err=%v)", created.DN, effMembers, err)
+	}
+
+	// primaryGroupID: GetUser resolves Domain Users (513), Domain Local rejected, Global Security succeeds, then restore Domain Users.
+	uWithPG, err := drv.GetUser(ctx, created.DN)
+	if err != nil || uWithPG.PrimaryGroupID != 513 || uWithPG.PrimaryGroup == nil || !strings.EqualFold(uWithPG.PrimaryGroup.Name, "Domain Users") {
+		t.Fatalf("expected Domain Users primary group on created user, got %+v (err=%v)", uWithPG, err)
+	}
+	origPrimaryDN := uWithPG.PrimaryGroup.DN
+	if err := drv.SetUserPrimaryGroup(ctx, created.DN, parentDL.DN); !errors.Is(err, directory.ErrConstraintViolation) {
+		t.Fatalf("expected ErrConstraintViolation setting Domain Local as primary group, got %v", err)
+	}
+	if err := drv.SetUserPrimaryGroup(ctx, created.DN, grp.DN); err != nil {
+		t.Fatalf("SetUserPrimaryGroup(user -> Global Security grp) failed: %v", err)
+	}
+	uChangedPG, err := drv.GetUser(ctx, created.DN)
+	if err != nil || uChangedPG.PrimaryGroup == nil || !strings.EqualFold(uChangedPG.PrimaryGroup.DN, grp.DN) {
+		t.Fatalf("expected PrimaryGroup updated to %s, got %+v (err=%v)", grp.DN, uChangedPG, err)
+	}
+	grpPrimaryView, err := drv.GetGroup(ctx, grp.DN)
+	if err != nil || grpPrimaryView.PrimaryMemberCount != 1 {
+		t.Fatalf("expected PrimaryMemberCount=1 on grp after SetUserPrimaryGroup, got %+v (err=%v)", grpPrimaryView, err)
+	}
+	// Restore Domain Users before deferred DeleteGroup(grp.DN) runs so AD allows deleting grp!
+	if err := drv.SetUserPrimaryGroup(ctx, created.DN, origPrimaryDN); err != nil {
+		t.Fatalf("restore primaryGroupID to Domain Users failed: %v", err)
+	}
+	if err := drv.RemoveGroupMember(ctx, parentDL.DN, grp.DN); err != nil {
+		t.Fatalf("RemoveGroupMember(grp from parentDL) failed: %v", err)
+	}
+	if err := drv.RemoveGroupMember(ctx, grp.DN, created.DN); err != nil {
+		t.Fatalf("RemoveGroupMember(user from grp) failed: %v", err)
+	}
+
 	// Soft-disable + move to Archive OU
 	if err := drv.DisableUser(ctx, created.DN, "OU=Disabled,DC=lab,DC=local"); err != nil {
 		t.Fatalf("DisableUser to Archive OU failed: %v", err)

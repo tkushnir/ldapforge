@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -197,7 +198,17 @@ func (s *mockLDAPServer) handleModify(conn net.Conn, msgID int, opBody []byte) {
 		case 0: // add
 			entry.Attrs[attrName] = append(entry.Attrs[attrName], vals...)
 		case 1: // delete
-			delete(entry.Attrs, attrName)
+			if len(vals) == 0 {
+				delete(entry.Attrs, attrName)
+			} else {
+				rem := make([]string, 0, len(entry.Attrs[attrName]))
+				for _, cur := range entry.Attrs[attrName] {
+					if !slices.ContainsFunc(vals, func(dv string) bool { return strings.EqualFold(cur, dv) }) {
+						rem = append(rem, cur)
+					}
+				}
+				entry.Attrs[attrName] = rem
+			}
 		case 2: // replace
 			if len(vals) == 0 {
 				delete(entry.Attrs, attrName)
@@ -383,6 +394,37 @@ func matchBERFilter(tag byte, body []byte, e mockLDAPEntry) bool {
 			return false
 		}
 		attr, want := string(attrBytes), string(valBytes)
+		for k, vals := range e.Attrs {
+			if strings.EqualFold(k, attr) {
+				for _, v := range vals {
+					if strings.EqualFold(v, want) {
+						return true
+					}
+					if strings.EqualFold(attr, "objectSid") && strings.EqualFold(DecodeObjectSID([]byte(v)), want) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	case 0xa9: // extensibleMatch (supports memberOf:1.2.840.113556.1.4.1941:=<dn>)
+		r := bytes.NewReader(body)
+		var attr, want string
+		for r.Len() > 0 {
+			ct, cb, err := readTLV(r)
+			if err != nil {
+				return false
+			}
+			switch ct {
+			case 0x82:
+				attr = string(cb)
+			case 0x83:
+				want = string(cb)
+			}
+		}
+		if attr == "" || want == "" {
+			return false
+		}
 		for k, vals := range e.Attrs {
 			if strings.EqualFold(k, attr) {
 				for _, v := range vals {
@@ -1411,5 +1453,289 @@ func TestOfficeRoomNumberAndStandaloneGecos(t *testing.T) {
 	uRoomUpd, err := drvRoom.UpdateUser(ctx, uRoom.DN, directory.UpdateUserInput{RoomNumber: &newRoom})
 	if err != nil || uRoomUpd.RoomNumber != "314C" {
 		t.Fatalf("UpdateUser(roomNumber) failed: u=%+v err=%v", uRoomUpd, err)
+	}
+}
+
+func makeBinarySID(subAuths ...uint32) string {
+	buf := []byte{1, byte(len(subAuths)), 0, 0, 0, 0, 0, 5}
+	for _, s := range subAuths {
+		var tmp [4]byte
+		binary.LittleEndian.PutUint32(tmp[:], s)
+		buf = append(buf, tmp[:]...)
+	}
+	return string(buf)
+}
+
+func TestAdvancedADGroupsTypesNestingAndPrimaryGroup(t *testing.T) {
+	ctx := t.Context()
+	dc := newMockLDAPServer(t)
+	drv := newMockDriver(t, []string{dc.URL()}, config.FailoverModePriority)
+
+	domainUsersSID := makeBinarySID(21, 100, 200, 300, 513)
+	devsSID := makeBinarySID(21, 100, 200, 300, 1201)
+	dlSID := makeBinarySID(21, 100, 200, 300, 1202)
+	distSID := makeBinarySID(21, 100, 200, 300, 1203)
+	aliceSID := makeBinarySID(21, 100, 200, 300, 1101)
+	bobSID := makeBinarySID(21, 100, 200, 300, 1102)
+	adminSID := makeBinarySID(21, 100, 200, 300, 500)
+
+	domUsersDN := "CN=Domain Users,CN=Users,DC=lab,DC=local"
+	aliceDN := "CN=alice,OU=Users,DC=lab,DC=local"
+	bobDN := "CN=bob,OU=Users,DC=lab,DC=local"
+	pcDN := "CN=WS01,CN=Computers,DC=lab,DC=local"
+	adminDN := "CN=Administrator,CN=Users,DC=lab,DC=local"
+	builtinDN := "CN=Backup Operators,CN=Builtin,DC=lab,DC=local"
+
+	// 1. Create Global Security, Domain Local Security, and Universal Distribution groups with mail.
+	devsGrp, err := drv.CreateGroup(ctx, directory.CreateGroupInput{
+		Name:          "Devs",
+		Description:   "Engineering",
+		Mail:          "devs@lab.local",
+		TargetOU:      "OU=Groups,DC=lab,DC=local",
+		GroupCategory: directory.GroupCategorySecurity,
+		GroupScope:    directory.GroupScopeGlobal,
+	})
+	if err != nil {
+		t.Fatalf("CreateGroup(Devs): %v", err)
+	}
+	if devsGrp.GroupCategory != directory.GroupCategorySecurity || devsGrp.GroupScope != directory.GroupScopeGlobal || devsGrp.Mail != "devs@lab.local" {
+		t.Fatalf("unexpected Devs group: %+v", devsGrp)
+	}
+
+	dlGrp, err := drv.CreateGroup(ctx, directory.CreateGroupInput{
+		Name:          "FileShare-RW",
+		TargetOU:      "OU=Groups,DC=lab,DC=local",
+		GroupCategory: directory.GroupCategorySecurity,
+		GroupScope:    directory.GroupScopeDomainLocal,
+	})
+	if err != nil {
+		t.Fatalf("CreateGroup(FileShare-RW): %v", err)
+	}
+
+	distGrp, err := drv.CreateGroup(ctx, directory.CreateGroupInput{
+		Name:          "Announcements",
+		Mail:          "announce@lab.local",
+		TargetOU:      "OU=Groups,DC=lab,DC=local",
+		GroupCategory: directory.GroupCategoryDistribution,
+		GroupScope:    directory.GroupScopeUniversal,
+	})
+	if err != nil {
+		t.Fatalf("CreateGroup(Announcements): %v", err)
+	}
+
+	// Reject invalid mail and invalid groupType values on create.
+	if _, err := drv.CreateGroup(ctx, directory.CreateGroupInput{Name: "BadMail", Mail: "not-an-email"}); !errors.Is(err, directory.ErrInvalidEmail) {
+		t.Fatalf("expected ErrInvalidEmail, got %v", err)
+	}
+	if _, err := drv.CreateGroup(ctx, directory.CreateGroupInput{Name: "BadScope", GroupScope: "builtin_local"}); !errors.Is(err, directory.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for builtin_local, got %v", err)
+	}
+
+	// ListGroups filters by category, group_scope, and mail search.
+	distOnly, err := drv.ListGroups(ctx, directory.GroupQuery{GroupCategory: directory.GroupCategoryDistribution, All: true})
+	if err != nil || distOnly.Total != 1 || distOnly.Items[0].Name != "Announcements" {
+		t.Fatalf("ListGroups(distribution) unexpected: %+v (err=%v)", distOnly, err)
+	}
+	dlOnly, err := drv.ListGroups(ctx, directory.GroupQuery{GroupScope: directory.GroupScopeDomainLocal, All: true})
+	if err != nil || dlOnly.Total != 1 || dlOnly.Items[0].Name != "FileShare-RW" {
+		t.Fatalf("ListGroups(domain_local) unexpected: %+v (err=%v)", dlOnly, err)
+	}
+	byMail, err := drv.ListGroups(ctx, directory.GroupQuery{Search: "announce@lab", All: true})
+	if err != nil || byMail.Total != 1 || byMail.Items[0].Name != "Announcements" {
+		t.Fatalf("ListGroups(search mail) unexpected: %+v (err=%v)", byMail, err)
+	}
+
+	// 2. UpdateGroup: block direct Global -> Domain Local, allow Universal -> Global + Security, allow clearing mail.
+	dlScope := directory.GroupScopeDomainLocal
+	if _, err := drv.UpdateGroup(ctx, devsGrp.DN, directory.UpdateGroupInput{GroupScope: &dlScope}); !errors.Is(err, directory.ErrConstraintViolation) {
+		t.Fatalf("expected ErrConstraintViolation converting Global -> Domain Local, got %v", err)
+	}
+	secCat := directory.GroupCategorySecurity
+	globalScope := directory.GroupScopeGlobal
+	emptyMail := ""
+	updDist, err := drv.UpdateGroup(ctx, distGrp.DN, directory.UpdateGroupInput{
+		GroupCategory: &secCat,
+		GroupScope:    &globalScope,
+		Mail:          &emptyMail,
+	})
+	if err != nil || updDist.GroupCategory != directory.GroupCategorySecurity || updDist.GroupScope != directory.GroupScopeGlobal || updDist.Mail != "" {
+		t.Fatalf("UpdateGroup(two-step scope+category + clear mail) unexpected: g=%+v err=%v", updDist, err)
+	}
+	// Restore Announcements back to Universal Distribution for primaryGroupID rejection test below.
+	distCat := directory.GroupCategoryDistribution
+	univScope := directory.GroupScopeUniversal
+	if _, err := drv.UpdateGroup(ctx, distGrp.DN, directory.UpdateGroupInput{GroupCategory: &distCat, GroupScope: &univScope}); err != nil {
+		t.Fatalf("restore Announcements groupType: %v", err)
+	}
+
+	// Seed SIDs, Domain Users, users, computer, and protected built-in group on mock DC.
+	dc.mu.Lock()
+	dc.entries[strings.ToLower(devsGrp.DN)].Attrs["objectSid"] = []string{devsSID}
+	dc.entries[strings.ToLower(dlGrp.DN)].Attrs["objectSid"] = []string{dlSID}
+	dc.entries[strings.ToLower(distGrp.DN)].Attrs["objectSid"] = []string{distSID}
+	dc.entries[strings.ToLower(domUsersDN)] = mockLDAPEntry{
+		DN: domUsersDN,
+		Attrs: map[string][]string{
+			"objectClass":    {"top", "group"},
+			"cn":             {"Domain Users"},
+			"sAMAccountName": {"Domain Users"},
+			"groupType":      {"-2147483646"},
+			"objectSid":      {domainUsersSID},
+		},
+	}
+	dc.entries[strings.ToLower(builtinDN)] = mockLDAPEntry{
+		DN: builtinDN,
+		Attrs: map[string][]string{
+			"objectClass":    {"top", "group"},
+			"cn":             {"Backup Operators"},
+			"sAMAccountName": {"Backup Operators"},
+			"groupType":      {"-2147483643"},
+		},
+	}
+	dc.entries[strings.ToLower(aliceDN)] = mockLDAPEntry{
+		DN: aliceDN,
+		Attrs: map[string][]string{
+			"objectClass":    {"top", "person", "organizationalPerson", "user"},
+			"cn":             {"alice"},
+			"sAMAccountName": {"alice"},
+			"displayName":    {"Alice Smith"},
+			"mail":           {"alice@lab.local"},
+			"objectSid":      {aliceSID},
+			"primaryGroupID": {"513"},
+			"memberOf":       {devsGrp.DN},
+		},
+	}
+	dc.entries[strings.ToLower(bobDN)] = mockLDAPEntry{
+		DN: bobDN,
+		Attrs: map[string][]string{
+			"objectClass":    {"top", "person", "organizationalPerson", "user"},
+			"cn":             {"bob"},
+			"sAMAccountName": {"bob"},
+			"displayName":    {"Bob Jones"},
+			"objectSid":      {bobSID},
+			"primaryGroupID": {"513"},
+			"memberOf":       {dlGrp.DN},
+		},
+	}
+	dc.entries[strings.ToLower(pcDN)] = mockLDAPEntry{
+		DN: pcDN,
+		Attrs: map[string][]string{
+			"objectClass":    {"top", "person", "organizationalPerson", "user", "computer"},
+			"cn":             {"WS01"},
+			"sAMAccountName": {"WS01$"},
+			"primaryGroupID": {"515"},
+		},
+	}
+	dc.entries[strings.ToLower(adminDN)] = mockLDAPEntry{
+		DN: adminDN,
+		Attrs: map[string][]string{
+			"objectClass":    {"top", "person", "organizationalPerson", "user"},
+			"cn":             {"Administrator"},
+			"sAMAccountName": {"Administrator"},
+			"objectSid":      {adminSID},
+			"primaryGroupID": {"513"},
+		},
+	}
+	dc.mu.Unlock()
+
+	// Protected built-in group cannot be updated.
+	newDesc := "Hacked"
+	if _, err := drv.UpdateGroup(ctx, builtinDN, directory.UpdateGroupInput{Description: &newDesc}); !errors.Is(err, directory.ErrProtectedObject) {
+		t.Fatalf("expected ErrProtectedObject updating built-in group, got %v", err)
+	}
+
+	// 3. Nested groups: valid Global inside Domain Local, invalid Domain Local inside Global, self-nesting, cycle detection.
+	if err := drv.AddGroupMember(ctx, devsGrp.DN, devsGrp.DN); !errors.Is(err, directory.ErrConstraintViolation) {
+		t.Fatalf("expected ErrConstraintViolation on self-membership, got %v", err)
+	}
+	if err := drv.AddGroupMember(ctx, devsGrp.DN, dlGrp.DN); !errors.Is(err, directory.ErrConstraintViolation) {
+		t.Fatalf("expected ErrConstraintViolation nesting Domain Local inside Global, got %v", err)
+	}
+	if err := drv.AddGroupMember(ctx, dlGrp.DN, devsGrp.DN); err != nil {
+		t.Fatalf("AddGroupMember(Devs into FileShare-RW): %v", err)
+	}
+	if err := drv.AddGroupMember(ctx, dlGrp.DN, bobDN); err != nil {
+		t.Fatalf("AddGroupMember(bob into FileShare-RW): %v", err)
+	}
+	if err := drv.AddGroupMember(ctx, dlGrp.DN, pcDN); err != nil {
+		t.Fatalf("AddGroupMember(WS01 into FileShare-RW): %v", err)
+	}
+	// Simulate AD back-link memberOf on Devs -> FileShare-RW and alice transitive memberOf -> FileShare-RW.
+	dc.mu.Lock()
+	dc.entries[strings.ToLower(devsGrp.DN)].Attrs["memberOf"] = []string{dlGrp.DN}
+	dc.entries[strings.ToLower(aliceDN)].Attrs["memberOf"] = []string{devsGrp.DN, dlGrp.DN}
+	dc.mu.Unlock()
+
+	// Cycle check: FileShare-RW is already an ancestor of Devs; simulate another Domain Local parent to test cycle check.
+	if err := drv.AddGroupMember(ctx, dlGrp.DN, builtinDN); !errors.Is(err, directory.ErrConstraintViolation) {
+		t.Fatalf("expected ErrConstraintViolation nesting BuiltinLocal inside DomainLocal, got %v", err)
+	}
+	cycleGrp, err := drv.CreateGroup(ctx, directory.CreateGroupInput{
+		Name:          "CycleParent",
+		TargetOU:      "OU=Groups,DC=lab,DC=local",
+		GroupCategory: directory.GroupCategorySecurity,
+		GroupScope:    directory.GroupScopeGlobal,
+	})
+	if err != nil {
+		t.Fatalf("CreateGroup(CycleParent): %v", err)
+	}
+	dc.mu.Lock()
+	dc.entries[strings.ToLower(devsGrp.DN)].Attrs["memberOf"] = []string{dlGrp.DN, cycleGrp.DN}
+	dc.mu.Unlock()
+	if err := drv.AddGroupMember(ctx, devsGrp.DN, cycleGrp.DN); !errors.Is(err, directory.ErrConstraintViolation) {
+		t.Fatalf("expected ErrConstraintViolation on circular nesting, got %v", err)
+	}
+
+	// Verify GetGroup member ObjectType enrichment + MemberOf + PrimaryMembers.
+	dlFull, err := drv.GetGroup(ctx, dlGrp.DN)
+	if err != nil {
+		t.Fatalf("GetGroup(FileShare-RW): %v", err)
+	}
+	if dlFull.MemberCount != 3 || len(dlFull.Members) != 3 {
+		t.Fatalf("expected 3 typed direct members, got %+v", dlFull.Members)
+	}
+	if dlFull.Members[0].ObjectType != directory.MemberTypeGroup || dlFull.Members[0].GroupScope != directory.GroupScopeGlobal ||
+		dlFull.Members[1].ObjectType != directory.MemberTypeUser ||
+		dlFull.Members[2].ObjectType != directory.MemberTypeComputer {
+		t.Fatalf("unexpected member ordering/types: %+v", dlFull.Members)
+	}
+	devsFull, err := drv.GetGroup(ctx, devsGrp.DN)
+	if err != nil || len(devsFull.MemberOf) != 2 {
+		t.Fatalf("expected Devs MemberOf populated with 2 parent groups, got %+v (err=%v)", devsFull, err)
+	}
+	domUsersFull, err := drv.GetGroup(ctx, domUsersDN)
+	if err != nil || domUsersFull.PrimaryMemberCount != 3 {
+		t.Fatalf("expected 3 primary members on Domain Users (alice, bob, Administrator), got count=%d err=%v", domUsersFull.PrimaryMemberCount, err)
+	}
+
+	// Verify ListEffectiveGroupMembers marks direct vs inherited users.
+	eff, err := drv.ListEffectiveGroupMembers(ctx, dlGrp.DN, 1, 25)
+	if err != nil || eff.Total != 2 {
+		t.Fatalf("expected 2 effective users in FileShare-RW (alice inherited + bob direct), got %+v (err=%v)", eff, err)
+	}
+	if eff.Items[0].Username != "alice" || !eff.Items[0].IsInherited || eff.Items[1].Username != "bob" || eff.Items[1].IsInherited {
+		t.Fatalf("unexpected effective members direct/inherited flags: %+v", eff.Items)
+	}
+
+	// 4. Primary Group resolution on GetUser + SetUserPrimaryGroup validation & happy path.
+	aliceGot, err := drv.GetUser(ctx, aliceDN)
+	if err != nil || aliceGot.PrimaryGroupID != 513 || aliceGot.PrimaryGroup == nil || aliceGot.PrimaryGroup.Name != "Domain Users" {
+		t.Fatalf("expected GetUser(alice) to resolve PrimaryGroup=Domain Users, got %+v (err=%v)", aliceGot, err)
+	}
+	if err := drv.SetUserPrimaryGroup(ctx, adminDN, devsGrp.DN); !errors.Is(err, directory.ErrProtectedObject) {
+		t.Fatalf("expected ErrProtectedObject changing primary group of Administrator, got %v", err)
+	}
+	if err := drv.SetUserPrimaryGroup(ctx, aliceDN, dlGrp.DN); !errors.Is(err, directory.ErrConstraintViolation) {
+		t.Fatalf("expected ErrConstraintViolation setting Domain Local as primary group, got %v", err)
+	}
+	if err := drv.SetUserPrimaryGroup(ctx, aliceDN, distGrp.DN); !errors.Is(err, directory.ErrConstraintViolation) {
+		t.Fatalf("expected ErrConstraintViolation setting Distribution group as primary group, got %v", err)
+	}
+	if err := drv.SetUserPrimaryGroup(ctx, aliceDN, devsGrp.DN); err != nil {
+		t.Fatalf("SetUserPrimaryGroup(alice -> Devs): %v", err)
+	}
+	aliceAfter, err := drv.GetUser(ctx, aliceDN)
+	if err != nil || aliceAfter.PrimaryGroupID != 1201 || aliceAfter.PrimaryGroup == nil || aliceAfter.PrimaryGroup.Name != "Devs" {
+		t.Fatalf("expected alice PrimaryGroup updated to Devs (1201), got %+v (err=%v)", aliceAfter, err)
 	}
 }

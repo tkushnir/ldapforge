@@ -18,6 +18,7 @@ type groupView struct {
 	CanManageMembers bool `json:"can_manage_members"`
 	CanUpdate        bool `json:"can_update"`
 	CanDelete        bool `json:"can_delete"`
+	CanMove          bool `json:"can_move"`
 }
 
 type groupListResponse struct {
@@ -44,11 +45,13 @@ func (s *Server) handleListGroups(w http.ResponseWriter, r *http.Request) {
 
 	start := time.Now()
 	res, err := s.driver.ListGroups(r.Context(), directory.GroupQuery{
-		Search: q.Get("search"),
-		BaseOU: strings.TrimSpace(q.Get("ou")),
-		Kind:   strings.TrimSpace(q.Get("kind")),
-		Scope:  driverScope,
-		All:    true,
+		Search:        q.Get("search"),
+		BaseOU:        strings.TrimSpace(q.Get("ou")),
+		Kind:          strings.TrimSpace(q.Get("kind")),
+		Scope:         driverScope,
+		GroupCategory: directory.NormalizeGroupCategory(q.Get("category")),
+		GroupScope:    directory.NormalizeGroupScope(q.Get("group_scope")),
+		All:           true,
 	})
 	s.metrics.ObserveLDAP(s.driver.Name(), "list_groups", err, time.Since(start))
 	if err != nil {
@@ -74,6 +77,7 @@ func (s *Server) handleListGroups(w http.ResponseWriter, r *http.Request) {
 			CanManageMembers: canManage,
 			CanUpdate:        actor.Policy.CanGroup(config.ActionUpdate, g.DN) && !g.Protected,
 			CanDelete:        actor.Policy.CanGroup(config.ActionDelete, g.DN) && !g.Protected,
+			CanMove:          actor.Policy.CanGroup(config.ActionMove, g.DN) && !g.Protected,
 		})
 	}
 	resp := groupListResponse{
@@ -103,11 +107,20 @@ func (s *Server) handleGetGroup(w http.ResponseWriter, r *http.Request) {
 		writeDirError(w, err)
 		return
 	}
+	if len(g.MemberOf) > 0 {
+		parents := make([]directory.GroupRef, len(g.MemberOf))
+		for i, pg := range g.MemberOf {
+			pg.CanManageMembers = new(actor.Policy.CanManageGroupMembership(g.DN, pg.DN, pg.Name))
+			parents[i] = pg
+		}
+		g.MemberOf = parents
+	}
 	writeJSON(w, http.StatusOK, groupView{
 		Group:            *g,
 		CanManageMembers: actor.Policy.CanManageGroupMembership("", g.DN, g.Name),
 		CanUpdate:        actor.Policy.CanGroup(config.ActionUpdate, g.DN) && !g.Protected,
 		CanDelete:        actor.Policy.CanGroup(config.ActionDelete, g.DN) && !g.Protected,
+		CanMove:          actor.Policy.CanGroup(config.ActionMove, g.DN) && !g.Protected,
 	})
 }
 
@@ -117,6 +130,12 @@ func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 	if err := decodeJSON(r, &in); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", "Invalid group payload: "+err.Error())
 		return
+	}
+	if strings.TrimSpace(in.Mail) != "" {
+		if err := directory.ValidateEmail(in.Mail); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_email", err.Error())
+			return
+		}
 	}
 	if strings.TrimSpace(in.TargetOU) == "" {
 		if actor.Policy.DefaultGroupOU != "" {
@@ -134,7 +153,13 @@ func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	g, err := s.driver.CreateGroup(r.Context(), in)
 	s.metrics.ObserveLDAP(s.driver.Name(), "create_group", err, time.Since(start))
-	s.auditEvent(actor, "group.create", in.TargetOU, map[string]any{"name": in.Name, "kind": in.Kind}, err)
+	s.auditEvent(actor, "group.create", in.TargetOU, map[string]any{
+		"name":           in.Name,
+		"kind":           in.Kind,
+		"group_category": in.GroupCategory,
+		"group_scope":    in.GroupScope,
+		"mail":           in.Mail,
+	}, err)
 	if err != nil {
 		writeDirError(w, err)
 		return
@@ -159,10 +184,22 @@ func (s *Server) handleUpdateGroup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", "Invalid update payload")
 		return
 	}
+	if in.Mail != nil && strings.TrimSpace(*in.Mail) != "" {
+		if err := directory.ValidateEmail(*in.Mail); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_email", err.Error())
+			return
+		}
+	}
 	start := time.Now()
 	g, err := s.driver.UpdateGroup(r.Context(), dn, in)
 	s.metrics.ObserveLDAP(s.driver.Name(), "update_group", err, time.Since(start))
-	s.auditEvent(actor, "group.update", dn, map[string]any{"description": in.Description, "gid_number": in.GIDNumber}, err)
+	s.auditEvent(actor, "group.update", dn, map[string]any{
+		"description":    in.Description,
+		"mail":           in.Mail,
+		"group_category": in.GroupCategory,
+		"group_scope":    in.GroupScope,
+		"gid_number":     in.GIDNumber,
+	}, err)
 	if err != nil {
 		writeDirError(w, err)
 		return
@@ -248,34 +285,46 @@ func (s *Server) handleAddGroupMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		UserDN string `json:"user_dn"`
-		UserID string `json:"user_id"`
+		MemberDN string `json:"member_dn"`
+		MemberID string `json:"member_id"`
+		UserDN   string `json:"user_dn"`
+		UserID   string `json:"user_id"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
 		return
 	}
-	userDN := strings.TrimSpace(req.UserDN)
-	if userDN == "" && req.UserID != "" {
-		userDN, err = directory.DecodeDN(req.UserID)
+	memberDN := strings.TrimSpace(req.MemberDN)
+	if memberDN == "" && req.MemberID != "" {
+		memberDN, err = directory.DecodeDN(req.MemberID)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_member_id", err.Error())
+			return
+		}
+	}
+	if memberDN == "" {
+		memberDN = strings.TrimSpace(req.UserDN)
+	}
+	if memberDN == "" && req.UserID != "" {
+		memberDN, err = directory.DecodeDN(req.UserID)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_user_id", err.Error())
 			return
 		}
 	}
-	if userDN == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "user_dn or user_id is required")
+	if memberDN == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "member_dn/member_id or user_dn/user_id is required")
 		return
 	}
-	if !actor.Policy.CanManageGroupMembership(userDN, groupDN, directory.FirstRDNValue(groupDN)) {
-		s.auditEvent(actor, "group.add_member", groupDN, map[string]any{"user_dn": userDN}, errDenied)
+	if !actor.Policy.CanManageGroupMembership(memberDN, groupDN, directory.FirstRDNValue(groupDN)) {
+		s.auditEvent(actor, "group.add_member", groupDN, map[string]any{"member_dn": memberDN}, errDenied)
 		writeError(w, http.StatusForbidden, "forbidden", "Your role cannot modify membership of this group")
 		return
 	}
 	start := time.Now()
-	err = s.driver.AddGroupMember(r.Context(), groupDN, userDN)
+	err = s.driver.AddGroupMember(r.Context(), groupDN, memberDN)
 	s.metrics.ObserveLDAP(s.driver.Name(), "add_group_member", err, time.Since(start))
-	s.auditEvent(actor, "group.add_member", groupDN, map[string]any{"user_dn": userDN}, err)
+	s.auditEvent(actor, "group.add_member", groupDN, map[string]any{"member_dn": memberDN}, err)
 	if err != nil {
 		writeDirError(w, err)
 		return
@@ -296,19 +345,47 @@ func (s *Server) handleRemoveGroupMember(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if !actor.Policy.CanManageGroupMembership(memberDN, groupDN, directory.FirstRDNValue(groupDN)) {
-		s.auditEvent(actor, "group.remove_member", groupDN, map[string]any{"user_dn": memberDN}, errDenied)
+		s.auditEvent(actor, "group.remove_member", groupDN, map[string]any{"member_dn": memberDN}, errDenied)
 		writeError(w, http.StatusForbidden, "forbidden", "Your role cannot modify membership of this group")
 		return
 	}
 	start := time.Now()
 	err = s.driver.RemoveGroupMember(r.Context(), groupDN, memberDN)
 	s.metrics.ObserveLDAP(s.driver.Name(), "remove_group_member", err, time.Since(start))
-	s.auditEvent(actor, "group.remove_member", groupDN, map[string]any{"user_dn": memberDN}, err)
+	s.auditEvent(actor, "group.remove_member", groupDN, map[string]any{"member_dn": memberDN}, err)
 	if err != nil {
 		writeDirError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "removed"})
+}
+
+func (s *Server) handleListEffectiveGroupMembers(w http.ResponseWriter, r *http.Request) {
+	actor := getActor(r)
+	if !actor.Policy.CanGroup(config.ActionRead, "") {
+		writeError(w, http.StatusForbidden, "forbidden", "Insufficient permissions to view group members")
+		return
+	}
+	groupDN, err := directory.DecodeDN(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", err.Error())
+		return
+	}
+	q := r.URL.Query()
+	page, _ := strconv.Atoi(q.Get("page"))
+	pageSize, _ := strconv.Atoi(q.Get("page_size"))
+	if pageSize <= 0 {
+		pageSize = 50
+	}
+
+	start := time.Now()
+	res, err := s.driver.ListEffectiveGroupMembers(r.Context(), groupDN, page, pageSize)
+	s.metrics.ObserveLDAP(s.driver.Name(), "list_effective_group_members", err, time.Since(start))
+	if err != nil {
+		writeDirError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleOUTree(w http.ResponseWriter, r *http.Request) {

@@ -551,6 +551,56 @@ func (s *Server) handleRemoveUserGroup(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "removed"})
 }
 
+func (s *Server) handleSetUserPrimaryGroup(w http.ResponseWriter, r *http.Request) {
+	actor := getActor(r)
+	userDN, err := directory.DecodeDN(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", err.Error())
+		return
+	}
+	var req struct {
+		GroupDN string `json:"group_dn"`
+		GroupID string `json:"group_id"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "Invalid request body")
+		return
+	}
+	groupDN := strings.TrimSpace(req.GroupDN)
+	if groupDN == "" && req.GroupID != "" {
+		groupDN, err = directory.DecodeDN(req.GroupID)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_group_id", err.Error())
+			return
+		}
+	}
+	if groupDN == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "group_dn or group_id is required")
+		return
+	}
+
+	if !actor.Policy.CanManageGroupMembership(userDN, groupDN, directory.FirstRDNValue(groupDN)) {
+		s.auditEvent(actor, "user.set_primary_group", userDN, map[string]any{"group_dn": groupDN}, errDenied)
+		writeError(w, http.StatusForbidden, "forbidden", "Your role cannot assign this primary group")
+		return
+	}
+
+	start := time.Now()
+	err = s.driver.SetUserPrimaryGroup(r.Context(), userDN, groupDN)
+	s.metrics.ObserveLDAP(s.driver.Name(), "set_user_primary_group", err, time.Since(start))
+	s.auditEvent(actor, "user.set_primary_group", userDN, map[string]any{"group_dn": groupDN}, err)
+	if err != nil {
+		writeDirError(w, err)
+		return
+	}
+	u, err := s.driver.GetUser(r.Context(), userDN)
+	if err != nil {
+		writeDirError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, maskUserFields(*u, actor.Policy))
+}
+
 func maskUserFields(u directory.User, p *rbac.EffectivePolicy) directory.User {
 	if p == nil {
 		return u
@@ -612,6 +662,11 @@ func maskUserFields(u directory.User, p *rbac.EffectivePolicy) directory.User {
 	}
 	if !p.IsFieldVisible("posix") && !p.IsFieldVisible("uidNumber") && !p.IsFieldVisible("gecos") {
 		u.POSIX = nil
+	}
+	if u.PrimaryGroup != nil {
+		pg := *u.PrimaryGroup
+		pg.CanManageMembers = new(p.CanManageGroupMembership(u.DN, pg.DN, pg.Name))
+		u.PrimaryGroup = &pg
 	}
 	if len(u.Groups) > 0 {
 		groups := make([]directory.GroupRef, len(u.Groups))

@@ -1043,6 +1043,14 @@ func (d *Driver) DeleteUserAvatar(ctx context.Context, dn string) error {
 	return nil
 }
 
+func (d *Driver) SetUserPrimaryGroup(context.Context, string, string) error {
+	return fmt.Errorf("%w: primaryGroupID is only supported on Active Directory", directory.ErrUnsupported)
+}
+
+func (d *Driver) ListEffectiveGroupMembers(context.Context, string, int, int) (*directory.PageResult[directory.MemberRef], error) {
+	return nil, fmt.Errorf("%w: effective transitive group members are only supported on Active Directory", directory.ErrUnsupported)
+}
+
 func (d *Driver) ListGroups(ctx context.Context, q directory.GroupQuery) (*directory.PageResult[directory.Group], error) {
 	c, err := d.cm.DialService(ctx)
 	if err != nil {
@@ -1136,7 +1144,7 @@ func (d *Driver) getGroupOnConn(c *directory.Conn, dn string, enrichMembers bool
 		uids := e.GetAttributeValues("memberUid")
 		g.Members = make([]directory.MemberRef, 0, len(uids))
 		for _, uid := range uids {
-			ref := directory.MemberRef{Username: uid, DisplayName: uid}
+			ref := directory.MemberRef{Username: uid, DisplayName: uid, ObjectType: directory.MemberTypeUser}
 			sreq := ldap.NewSearchRequest(d.cfg.LDAP.BaseDN, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 1, 5, false,
 				fmt.Sprintf("(&(objectClass=inetOrgPerson)(uid=%s))", ldap.EscapeFilter(uid)),
 				[]string{"dn", "displayName", "cn", "mail"}, nil)
@@ -1163,12 +1171,22 @@ func (d *Driver) getGroupOnConn(c *directory.Conn, dn string, enrichMembers bool
 			ref := directory.MemberRef{
 				DN:          mdn,
 				ID:          directory.EncodeDN(mdn),
-				Username:    directory.FirstRDNValue(mdn),
-				DisplayName: directory.FirstRDNValue(mdn),
+				Username:    directory.UnescapeFirstRDNValue(mdn),
+				DisplayName: directory.UnescapeFirstRDNValue(mdn),
+				ObjectType:  directory.MemberTypeUser,
 			}
-			mreq := ldap.NewSearchRequest(mdn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 5, false, "(objectClass=*)", []string{"uid", "displayName", "cn", "mail"}, nil)
+			mreq := ldap.NewSearchRequest(mdn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 5, false, "(objectClass=*)", []string{"objectClass", "uid", "displayName", "cn", "mail"}, nil)
 			if mres, err := c.Search(mreq); err == nil && len(mres.Entries) == 1 {
 				me := mres.Entries[0]
+				classes := me.GetAttributeValues("objectClass")
+				switch {
+				case hasObjectClass(classes, GroupKindGroupOfNames) || hasObjectClass(classes, "groupOfUniqueNames") || hasObjectClass(classes, GroupKindPosixGroup):
+					ref.ObjectType = directory.MemberTypeGroup
+				case hasObjectClass(classes, "inetOrgPerson") || hasObjectClass(classes, "person") || hasObjectClass(classes, "posixAccount"):
+					ref.ObjectType = directory.MemberTypeUser
+				case len(classes) > 0:
+					ref.ObjectType = directory.MemberTypeOther
+				}
 				if u := me.GetAttributeValue("uid"); u != "" {
 					ref.Username = u
 				}
@@ -1190,6 +1208,9 @@ func (d *Driver) CreateGroup(ctx context.Context, in directory.CreateGroupInput)
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
 		return nil, errors.New("group name is required")
+	}
+	if strings.TrimSpace(in.GroupCategory) != "" || strings.TrimSpace(in.GroupScope) != "" || strings.TrimSpace(in.Mail) != "" {
+		return nil, fmt.Errorf("%w: AD group category, scope, and mail are not supported by OpenLDAP", directory.ErrUnsupported)
 	}
 	kind := strings.TrimSpace(in.Kind)
 	if kind == "" {
@@ -1261,6 +1282,9 @@ func (d *Driver) CreateGroup(ctx context.Context, in directory.CreateGroupInput)
 }
 
 func (d *Driver) UpdateGroup(ctx context.Context, dn string, in directory.UpdateGroupInput) (*directory.Group, error) {
+	if in.GroupCategory != nil || in.GroupScope != nil || (in.Mail != nil && strings.TrimSpace(*in.Mail) != "") {
+		return nil, fmt.Errorf("%w: AD group category, scope, and mail are not supported by OpenLDAP", directory.ErrUnsupported)
+	}
 	c, err := d.cm.DialService(ctx)
 	if err != nil {
 		return nil, err

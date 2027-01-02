@@ -23,6 +23,11 @@ const (
 
 	// GroupTypeBuiltinLocal marks Active Directory built-in local groups (ADS_GROUP_TYPE_SYSTEM_CREATED).
 	GroupTypeBuiltinLocal = 0x00000001
+	GroupTypeGlobal       = 0x00000002
+	GroupTypeDomainLocal  = 0x00000004
+	GroupTypeUniversal    = 0x00000008
+	// GroupTypeSecurity marks Active Directory security-enabled groups (ADS_GROUP_TYPE_SECURITY_ENABLED).
+	GroupTypeSecurity int32 = -0x80000000
 
 	// Active Directory reserves RIDs below 1000 for built-in accounts and groups.
 	adWellKnownRIDLimit int64 = 1000
@@ -173,6 +178,126 @@ func SIDRID(sid string) (int64, bool) {
 		return 0, false
 	}
 	return rid, true
+}
+
+// DomainSIDPrefix strips the final RID component from a decoded domain SID string.
+func DomainSIDPrefix(sid string) string {
+	idx := strings.LastIndexByte(sid, '-')
+	if idx <= 0 {
+		return ""
+	}
+	return sid[:idx]
+}
+
+// DecodeGroupType decodes an AD groupType integer string into category ("security" | "distribution"),
+// scope ("global" | "domain_local" | "universal" | "builtin_local"), and the signed 32-bit raw value.
+func DecodeGroupType(raw string) (category, scope string, rawVal int32) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", "", 0
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return "", "", 0
+	}
+	gt := int32(v)
+	if (gt & GroupTypeSecurity) != 0 {
+		category = directory.GroupCategorySecurity
+	} else {
+		category = directory.GroupCategoryDistribution
+	}
+	switch {
+	case (gt & GroupTypeBuiltinLocal) != 0:
+		scope = directory.GroupScopeBuiltinLocal
+	case (gt & GroupTypeGlobal) != 0:
+		scope = directory.GroupScopeGlobal
+	case (gt & GroupTypeDomainLocal) != 0:
+		scope = directory.GroupScopeDomainLocal
+	case (gt & GroupTypeUniversal) != 0:
+		scope = directory.GroupScopeUniversal
+	}
+	return category, scope, gt
+}
+
+// EncodeGroupType encodes an AD group category and scope into the signed 32-bit groupType value.
+// Empty category defaults to "security"; empty scope defaults to "global".
+func EncodeGroupType(category, scope string) (int32, error) {
+	cat := strings.TrimSpace(category)
+	if cat == "" {
+		cat = directory.GroupCategorySecurity
+	} else {
+		cat = directory.NormalizeGroupCategory(cat)
+		if cat == "" {
+			return 0, fmt.Errorf("%w: invalid group_category %q (expected security or distribution)", directory.ErrInvalidInput, category)
+		}
+	}
+
+	sc := strings.TrimSpace(scope)
+	if sc == "" {
+		sc = directory.GroupScopeGlobal
+	} else {
+		sc = directory.NormalizeGroupScope(sc)
+		if sc == "" || sc == directory.GroupScopeBuiltinLocal {
+			return 0, fmt.Errorf("%w: invalid group_scope %q (expected global, domain_local, or universal)", directory.ErrInvalidInput, scope)
+		}
+	}
+
+	var gt int32
+	switch sc {
+	case directory.GroupScopeGlobal:
+		gt = GroupTypeGlobal
+	case directory.GroupScopeDomainLocal:
+		gt = GroupTypeDomainLocal
+	case directory.GroupScopeUniversal:
+		gt = GroupTypeUniversal
+	}
+	if cat == directory.GroupCategorySecurity {
+		gt |= GroupTypeSecurity
+	}
+	return gt, nil
+}
+
+// ValidateGroupScopeTransition enforces Active Directory's scope conversion rules.
+// Direct conversion between Global and Domain Local is prohibited; groups must convert via Universal first.
+func ValidateGroupScopeTransition(fromScope, toScope string) error {
+	if fromScope == "" || toScope == "" || fromScope == toScope {
+		return nil
+	}
+	if fromScope == directory.GroupScopeBuiltinLocal {
+		return fmt.Errorf("%w: built-in local group scope cannot be changed", directory.ErrProtectedObject)
+	}
+	if (fromScope == directory.GroupScopeGlobal && toScope == directory.GroupScopeDomainLocal) ||
+		(fromScope == directory.GroupScopeDomainLocal && toScope == directory.GroupScopeGlobal) {
+		return fmt.Errorf("%w: Active Directory does not allow direct conversion between Global and Domain Local groups; convert to Universal first", directory.ErrConstraintViolation)
+	}
+	return nil
+}
+
+// ValidateGroupNesting enforces Active Directory native-mode group nesting rules by group scope.
+func ValidateGroupNesting(parentScope, childScope string) error {
+	if parentScope == "" || childScope == "" {
+		return nil
+	}
+	if childScope == directory.GroupScopeBuiltinLocal {
+		return fmt.Errorf("%w: Built-in Local groups cannot be nested inside another group", directory.ErrConstraintViolation)
+	}
+	switch parentScope {
+	case directory.GroupScopeGlobal:
+		if childScope != directory.GroupScopeGlobal {
+			return fmt.Errorf("%w: Global groups can only contain Global groups (cannot nest %s group)", directory.ErrConstraintViolation, childScope)
+		}
+	case directory.GroupScopeUniversal:
+		if childScope != directory.GroupScopeGlobal && childScope != directory.GroupScopeUniversal {
+			return fmt.Errorf("%w: Universal groups can only contain Global or Universal groups (cannot nest %s group)", directory.ErrConstraintViolation, childScope)
+		}
+	case directory.GroupScopeBuiltinLocal:
+		if childScope != directory.GroupScopeGlobal && childScope != directory.GroupScopeUniversal {
+			return fmt.Errorf("%w: Built-in Local groups can only contain Global or Universal groups (cannot nest %s group)", directory.ErrConstraintViolation, childScope)
+		}
+	case directory.GroupScopeDomainLocal:
+		// Domain Local groups can contain Global, Universal, and Domain Local groups.
+	}
+	return nil
 }
 
 func isWellKnownSystemSID(sid string) bool {

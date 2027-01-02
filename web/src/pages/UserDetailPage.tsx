@@ -24,9 +24,11 @@ import { useAuth } from '../auth/AuthContext';
 import { PasswordGeneratorModal } from '../components/PasswordGeneratorModal';
 import { ConfirmDeleteModal } from '../components/ConfirmDeleteModal';
 import { DnText } from '../components/DnText';
+import { GroupBadges } from '../components/GroupBadges';
 import { UserAvatar } from '../components/UserAvatar';
 import { AvatarUploadModal, CroppedAvatarResult } from '../components/AvatarUploadModal';
 import { isValidEmail, resolveLocalizedLabel } from '../utils/fields';
+import { isEligiblePrimaryGroup } from '../utils/groups';
 
 function flattenOUs(nodes: OUNode[]): OUNode[] {
   const out: OUNode[] = [];
@@ -105,6 +107,8 @@ export function UserDetailPage() {
   const [mustChangeFlag, setMustChangeFlag] = useState(false);
   const [expiresDate, setExpiresDate] = useState('');
   const [selectedGroupDN, setSelectedGroupDN] = useState('');
+  const [editingPrimaryGroup, setEditingPrimaryGroup] = useState(false);
+  const [selectedPrimaryGroupDN, setSelectedPrimaryGroupDN] = useState('');
   const [moveTargetOU, setMoveTargetOU] = useState('');
   const [moveToArchive, setMoveToArchive] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -144,6 +148,8 @@ export function UserDetailPage() {
     setMustChangeFlag(u.must_change_password);
     setExpiresDate(u.account_expires ? u.account_expires.slice(0, 10) : '');
     setMoveTargetOU(u.ou || '');
+    setEditingPrimaryGroup(false);
+    setSelectedPrimaryGroupDN('');
   }, [u]);
 
   useEffect(() => {
@@ -372,11 +378,39 @@ export function UserDetailPage() {
 
   const allOUs = ouTreeQ.data ? flattenOUs(ouTreeQ.data.tree) : [];
   const memberGroupDNs = new Set((u.groups ?? []).map((g) => g.dn.toLowerCase()));
+  if (u.primary_group?.dn) {
+    memberGroupDNs.add(u.primary_group.dn.toLowerCase());
+  }
   const availableGroups = (assignableGroupsQ.data?.items ?? [])
     .filter((g) => (groupScope === 'all' || !g.system) && !memberGroupDNs.has(g.dn.toLowerCase()))
     .sort((a, b) => Number(Boolean(a.system)) - Number(Boolean(b.system)));
   const hasAssignableSystemGroups = Boolean(assignableGroupsQ.data?.has_assignable_system_groups);
   const showSystemGroupsToggle = canToggleSystemGroups && (showSystemGroups || hasAssignableSystemGroups);
+
+  // Eligible primary group targets: Global or Universal Security groups from current manageable groups + assignable groups.
+  const primaryGroupCandidates = (() => {
+    if (!me.capabilities.supports_primary_group || !canManageGroups || u.protected) return [];
+    const currentPrimaryDN = u.primary_group?.dn.toLowerCase() ?? '';
+    const byDN = new Map<string, { dn: string; name: string; system?: boolean }>();
+    for (const g of u.groups ?? []) {
+      const key = g.dn.toLowerCase();
+      if (key === currentPrimaryDN || g.can_manage_members === false) continue;
+      if (isEligiblePrimaryGroup(g)) {
+        byDN.set(key, { dn: g.dn, name: g.name });
+      }
+    }
+    for (const g of assignableGroupsQ.data?.items ?? []) {
+      if (groupScope !== 'all' && g.system) continue;
+      const key = g.dn.toLowerCase();
+      if (key === currentPrimaryDN || !isEligiblePrimaryGroup(g)) continue;
+      byDN.set(key, { dn: g.dn, name: g.name, system: g.system });
+    }
+    return Array.from(byDN.values()).sort((a, b) => {
+      const sysDiff = Number(Boolean(a.system)) - Number(Boolean(b.system));
+      if (sysDiff !== 0) return sysDiff;
+      return a.name.localeCompare(b.name);
+    });
+  })();
 
   const handleToggleSystemGroups = (checked: boolean) => {
     setShowSystemGroups(checked);
@@ -859,6 +893,95 @@ export function UserDetailPage() {
                 </label>
               )}
             </div>
+
+            {me.capabilities.supports_primary_group && (u.primary_group || u.primary_group_id) && (
+              <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-semibold text-slate-600">{t('users.primaryGroup')}:</span>
+                    <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-800">
+                      {u.primary_group ? (
+                        <Link to={`/groups/${u.primary_group.id}`} className="hover:underline">
+                          {u.primary_group.name}
+                        </Link>
+                      ) : (
+                        <span className="font-mono">RID {u.primary_group_id}</span>
+                      )}
+                      <span className="rounded bg-emerald-600/15 px-1.5 py-0.2 text-[10px] font-semibold text-emerald-900">
+                        {t('users.primaryBadge')}
+                      </span>
+                    </span>
+                    {u.primary_group && (
+                      <GroupBadges
+                        category={u.primary_group.group_category}
+                        scope={u.primary_group.group_scope}
+                        compact
+                      />
+                    )}
+                  </div>
+                  {canManageGroups && !u.protected && !editingPrimaryGroup && primaryGroupCandidates.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setSelectedPrimaryGroupDN('');
+                        setEditingPrimaryGroup(true);
+                      }}
+                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      {t('users.changePrimaryGroup')}
+                    </button>
+                  )}
+                </div>
+
+                {editingPrimaryGroup && (
+                  <div className="space-y-2 border-t border-slate-200 pt-2.5">
+                    <div className="flex flex-wrap gap-2">
+                      <select
+                        aria-label={t('users.selectPrimaryGroup')}
+                        value={selectedPrimaryGroupDN}
+                        onChange={(e) => setSelectedPrimaryGroupDN(e.target.value)}
+                        className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+                      >
+                        <option value="">{t('users.selectPrimaryGroup')}</option>
+                        {primaryGroupCandidates.map((pg) => (
+                          <option key={pg.dn} value={pg.dn}>
+                            {pg.system ? `${pg.name} (${t('groups.systemBadge')})` : pg.name}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={!selectedPrimaryGroupDN || busy}
+                        onClick={() =>
+                          runAction(async () => {
+                            await api.setUserPrimaryGroup(id, selectedPrimaryGroupDN);
+                            await qc.invalidateQueries({ queryKey: ['groups'] });
+                            setEditingPrimaryGroup(false);
+                            setSelectedPrimaryGroupDN('');
+                          }, t('users.primaryGroupUpdated'))
+                        }
+                        className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-40"
+                      >
+                        {t('users.applyPrimaryGroup')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingPrimaryGroup(false);
+                          setSelectedPrimaryGroupDN('');
+                        }}
+                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                      >
+                        {t('app.cancel')}
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-slate-500">{t('users.primaryGroupHint')}</p>
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="flex flex-wrap gap-2">
               {(u.groups ?? []).length === 0 ? (
                 <span className="text-sm text-slate-400">{t('app.noData')}</span>
@@ -871,6 +994,9 @@ export function UserDetailPage() {
                     <Link to={`/groups/${g.id}`} className="hover:text-indigo-600 hover:underline">
                       {g.name}
                     </Link>
+                    {g.group_category === 'distribution' && (
+                      <GroupBadges category={g.group_category} compact />
+                    )}
                     {canManageGroups && g.can_manage_members !== false && (
                       <button
                         type="button"

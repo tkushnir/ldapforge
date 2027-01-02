@@ -3,8 +3,12 @@ package sambaad
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"strconv"
 	"testing"
 	"time"
+
+	"github.com/tkushnir/ldapforge/internal/directory"
 )
 
 func TestEncodeUnicodePwd(t *testing.T) {
@@ -125,5 +129,97 @@ func TestSIDRIDAndSystemObjectClassification(t *testing.T) {
 	}
 	if IsSystemADGroup("CN=Users,OU=Groups,DC=lab,DC=local", "Users", "Users", "S-1-5-21-1-2-3-1111", "", "-2147483646", baseDN) {
 		t.Fatal("ordinary org group in OU=Groups must not be classified as system")
+	}
+}
+
+func TestGroupTypeEncodingDecodingTransitionsAndNesting(t *testing.T) {
+	if got := DomainSIDPrefix("S-1-5-21-100-200-300-513"); got != "S-1-5-21-100-200-300" {
+		t.Fatalf("DomainSIDPrefix = %q", got)
+	}
+	if got := DomainSIDPrefix("invalid"); got != "" {
+		t.Fatalf("expected empty prefix for invalid SID, got %q", got)
+	}
+
+	cases := []struct {
+		cat   string
+		scope string
+		want  int32
+	}{
+		{"", "", -2147483646},
+		{directory.GroupCategorySecurity, directory.GroupScopeGlobal, -2147483646},
+		{directory.GroupCategorySecurity, directory.GroupScopeDomainLocal, -2147483644},
+		{directory.GroupCategorySecurity, directory.GroupScopeUniversal, -2147483640},
+		{directory.GroupCategoryDistribution, directory.GroupScopeGlobal, 2},
+		{directory.GroupCategoryDistribution, directory.GroupScopeDomainLocal, 4},
+		{directory.GroupCategoryDistribution, directory.GroupScopeUniversal, 8},
+	}
+	for _, tc := range cases {
+		got, err := EncodeGroupType(tc.cat, tc.scope)
+		if err != nil || got != tc.want {
+			t.Fatalf("EncodeGroupType(%q, %q) = (%d, %v), want (%d, nil)", tc.cat, tc.scope, got, err, tc.want)
+		}
+		wantCat := tc.cat
+		if wantCat == "" {
+			wantCat = directory.GroupCategorySecurity
+		}
+		wantScope := tc.scope
+		if wantScope == "" {
+			wantScope = directory.GroupScopeGlobal
+		}
+		decCat, decScope, decRaw := DecodeGroupType(strconv.FormatInt(int64(got), 10))
+		if decCat != wantCat || decScope != wantScope || decRaw != got {
+			t.Fatalf("DecodeGroupType(%d) = (%q, %q, %d), want (%q, %q, %d)", got, decCat, decScope, decRaw, wantCat, wantScope, got)
+		}
+	}
+
+	// Built-in Local Security group (-2147483643 = 0x80000005).
+	bCat, bScope, _ := DecodeGroupType("-2147483643")
+	if bCat != directory.GroupCategorySecurity || bScope != directory.GroupScopeBuiltinLocal {
+		t.Fatalf("unexpected builtin local decode: cat=%q scope=%q", bCat, bScope)
+	}
+
+	if _, err := EncodeGroupType("invalid", "global"); !errors.Is(err, directory.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for bad category, got %v", err)
+	}
+	if _, err := EncodeGroupType("security", "builtin_local"); !errors.Is(err, directory.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for builtin_local scope, got %v", err)
+	}
+
+	// Scope transitions.
+	if err := ValidateGroupScopeTransition(directory.GroupScopeGlobal, directory.GroupScopeDomainLocal); !errors.Is(err, directory.ErrConstraintViolation) {
+		t.Fatalf("expected ErrConstraintViolation for global -> domain_local, got %v", err)
+	}
+	if err := ValidateGroupScopeTransition(directory.GroupScopeDomainLocal, directory.GroupScopeGlobal); !errors.Is(err, directory.ErrConstraintViolation) {
+		t.Fatalf("expected ErrConstraintViolation for domain_local -> global, got %v", err)
+	}
+	if err := ValidateGroupScopeTransition(directory.GroupScopeBuiltinLocal, directory.GroupScopeUniversal); !errors.Is(err, directory.ErrProtectedObject) {
+		t.Fatalf("expected ErrProtectedObject for builtin_local transition, got %v", err)
+	}
+	for _, pair := range [][2]string{
+		{directory.GroupScopeGlobal, directory.GroupScopeUniversal},
+		{directory.GroupScopeUniversal, directory.GroupScopeDomainLocal},
+		{directory.GroupScopeDomainLocal, directory.GroupScopeUniversal},
+		{directory.GroupScopeUniversal, directory.GroupScopeGlobal},
+	} {
+		if err := ValidateGroupScopeTransition(pair[0], pair[1]); err != nil {
+			t.Fatalf("expected valid transition %s -> %s, got %v", pair[0], pair[1], err)
+		}
+	}
+
+	// Nesting rules.
+	if err := ValidateGroupNesting(directory.GroupScopeGlobal, directory.GroupScopeGlobal); err != nil {
+		t.Fatalf("Global in Global should succeed: %v", err)
+	}
+	if err := ValidateGroupNesting(directory.GroupScopeGlobal, directory.GroupScopeUniversal); !errors.Is(err, directory.ErrConstraintViolation) {
+		t.Fatalf("expected ErrConstraintViolation nesting Universal into Global, got %v", err)
+	}
+	if err := ValidateGroupNesting(directory.GroupScopeUniversal, directory.GroupScopeDomainLocal); !errors.Is(err, directory.ErrConstraintViolation) {
+		t.Fatalf("expected ErrConstraintViolation nesting DomainLocal into Universal, got %v", err)
+	}
+	if err := ValidateGroupNesting(directory.GroupScopeDomainLocal, directory.GroupScopeDomainLocal); err != nil {
+		t.Fatalf("DomainLocal in DomainLocal should succeed: %v", err)
+	}
+	if err := ValidateGroupNesting(directory.GroupScopeDomainLocal, directory.GroupScopeBuiltinLocal); !errors.Is(err, directory.ErrConstraintViolation) {
+		t.Fatalf("expected ErrConstraintViolation nesting BuiltinLocal into DomainLocal, got %v", err)
 	}
 }

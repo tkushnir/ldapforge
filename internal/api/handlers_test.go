@@ -1414,3 +1414,158 @@ func TestAPIGroupScopeAssignableAndUserGroupCanManage(t *testing.T) {
 		t.Fatalf("expected 403 assigning built-in group outside allowed_ous, got %d", r.StatusCode)
 	}
 }
+
+func TestAPIAdvancedADGroupManagement(t *testing.T) {
+	var auditBuf bytes.Buffer
+	ts, drv := newTestServer(t, &auditBuf)
+
+	aliceDN := "CN=alice,OU=Employees,DC=lab,DC=local"
+	aliceID := directory.EncodeDN(aliceDN)
+	devsDN := "CN=Devs,OU=Groups,DC=lab,DC=local"
+	distDN := "CN=Newsletter,OU=Groups,DC=lab,DC=local"
+	dlDN := "CN=Files-RW,OU=Groups,DC=lab,DC=local"
+
+	drv.groups[devsDN] = directory.Group{
+		DN:            devsDN,
+		ID:            directory.EncodeDN(devsDN),
+		Name:          "Devs",
+		Kind:          "ad_group",
+		GroupCategory: directory.GroupCategorySecurity,
+		GroupScope:    directory.GroupScopeGlobal,
+		OU:            "OU=Groups,DC=lab,DC=local",
+		MemberOf: []directory.GroupRef{
+			{DN: dlDN, ID: directory.EncodeDN(dlDN), Name: "Files-RW", GroupCategory: directory.GroupCategorySecurity, GroupScope: directory.GroupScopeDomainLocal},
+		},
+	}
+	drv.groups[distDN] = directory.Group{
+		DN:            distDN,
+		ID:            directory.EncodeDN(distDN),
+		Name:          "Newsletter",
+		Kind:          "ad_group",
+		Mail:          "news@lab.local",
+		GroupCategory: directory.GroupCategoryDistribution,
+		GroupScope:    directory.GroupScopeUniversal,
+		OU:            "OU=Groups,DC=lab,DC=local",
+	}
+	drv.groups[dlDN] = directory.Group{
+		DN:            dlDN,
+		ID:            directory.EncodeDN(dlDN),
+		Name:          "Files-RW",
+		Kind:          "ad_group",
+		GroupCategory: directory.GroupCategorySecurity,
+		GroupScope:    directory.GroupScopeDomainLocal,
+		OU:            "OU=Groups,DC=lab,DC=local",
+	}
+	drv.effectiveMembers = map[string][]directory.MemberRef{
+		dlDN: {
+			{DN: aliceDN, ID: aliceID, Username: "alice", DisplayName: "Alice", ObjectType: directory.MemberTypeUser, IsInherited: true},
+		},
+	}
+
+	admCookies, admCSRF := loginAs(t, ts.URL, "admin")
+	opCookies, opCSRF := loginAs(t, ts.URL, "hrop")
+
+	// 1. Create group with AD category, scope, mail; reject invalid mail with 400.
+	r := doReq(t, http.MethodPost, ts.URL+"/api/v1/groups", admCookies, admCSRF, map[string]any{
+		"name":           "BadMailGrp",
+		"mail":           "not-valid",
+		"group_category": "distribution",
+		"group_scope":    "universal",
+	})
+	r.Body.Close()
+	if r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid group mail, got %d", r.StatusCode)
+	}
+
+	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/groups", admCookies, admCSRF, map[string]any{
+		"name":           "QA",
+		"description":    "QA Team",
+		"mail":           "qa@lab.local",
+		"group_category": "distribution",
+		"group_scope":    "universal",
+		"target_ou":      "OU=Groups,DC=lab,DC=local",
+	})
+	if r.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 creating AD group, got %d", r.StatusCode)
+	}
+	var created directory.Group
+	_ = json.NewDecoder(r.Body).Decode(&created)
+	r.Body.Close()
+	if created.GroupCategory != directory.GroupCategoryDistribution || created.GroupScope != directory.GroupScopeUniversal || created.Mail != "qa@lab.local" {
+		t.Fatalf("unexpected created group: %+v", created)
+	}
+
+	// 2. List groups filtered by category & group_scope.
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/groups?category=distribution&group_scope=universal", admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 listing distribution/universal groups, got %d", r.StatusCode)
+	}
+	var filtered groupListResponse
+	_ = json.NewDecoder(r.Body).Decode(&filtered)
+	r.Body.Close()
+	if filtered.Total != 2 {
+		t.Fatalf("expected 2 universal distribution groups (Newsletter, QA), got %d", filtered.Total)
+	}
+
+	// 3. GetGroup populates can_move and member_of.can_manage_members.
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/groups/"+directory.EncodeDN(devsDN), admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 getting Devs group, got %d", r.StatusCode)
+	}
+	var devsView groupView
+	_ = json.NewDecoder(r.Body).Decode(&devsView)
+	r.Body.Close()
+	if !devsView.CanMove || len(devsView.MemberOf) != 1 || devsView.MemberOf[0].CanManageMembers == nil || !*devsView.MemberOf[0].CanManageMembers {
+		t.Fatalf("expected can_move=true and annotated member_of, got %+v", devsView)
+	}
+
+	// 4. Add nested group member via member_dn and fetch effective members.
+	r = doReq(t, http.MethodPost, ts.URL+"/api/v1/groups/"+directory.EncodeDN(dlDN)+"/members", admCookies, admCSRF, map[string]string{
+		"member_dn": devsDN,
+	})
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 adding nested group via member_dn, got %d", r.StatusCode)
+	}
+
+	r = doReq(t, http.MethodGet, ts.URL+"/api/v1/groups/"+directory.EncodeDN(dlDN)+"/effective-members?page=1&page_size=25", admCookies, admCSRF, nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on effective-members, got %d", r.StatusCode)
+	}
+	var effRes directory.PageResult[directory.MemberRef]
+	_ = json.NewDecoder(r.Body).Decode(&effRes)
+	r.Body.Close()
+	if effRes.Total != 1 || effRes.Items[0].Username != "alice" || !effRes.Items[0].IsInherited {
+		t.Fatalf("unexpected effective members response: %+v", effRes)
+	}
+
+	// 5. PUT /api/v1/users/{id}/primary-group: operator denied for unpermitted group (403), invalid target -> 422, valid -> 200.
+	r = doReq(t, http.MethodPut, ts.URL+"/api/v1/users/"+aliceID+"/primary-group", opCookies, opCSRF, map[string]string{
+		"group_dn": devsDN,
+	})
+	r.Body.Close()
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for operator setting unpermitted primary group, got %d", r.StatusCode)
+	}
+
+	r = doReq(t, http.MethodPut, ts.URL+"/api/v1/users/"+aliceID+"/primary-group", admCookies, admCSRF, map[string]string{
+		"group_dn": distDN,
+	})
+	r.Body.Close()
+	if r.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 setting distribution group as primary group, got %d", r.StatusCode)
+	}
+
+	r = doReq(t, http.MethodPut, ts.URL+"/api/v1/users/"+aliceID+"/primary-group", admCookies, admCSRF, map[string]string{
+		"group_dn": devsDN,
+	})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 setting Global Security group as primary group, got %d", r.StatusCode)
+	}
+	var updUser directory.User
+	_ = json.NewDecoder(r.Body).Decode(&updUser)
+	r.Body.Close()
+	if updUser.PrimaryGroup == nil || updUser.PrimaryGroup.DN != devsDN || !updUser.PrimaryGroup.IsPrimary {
+		t.Fatalf("expected updated user primary_group=%s, got %+v", devsDN, updUser.PrimaryGroup)
+	}
+}

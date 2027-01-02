@@ -121,6 +121,7 @@ func (s *Server) Handler() http.Handler {
 			priv.Delete("/users/{id}", s.handleDeleteUser)
 			priv.Post("/users/{id}/groups", s.handleAddUserGroup)
 			priv.Delete("/users/{id}/groups/{groupId}", s.handleRemoveUserGroup)
+			priv.Put("/users/{id}/primary-group", s.handleSetUserPrimaryGroup)
 
 			// Groups
 			priv.Get("/groups", s.handleListGroups)
@@ -131,6 +132,7 @@ func (s *Server) Handler() http.Handler {
 			priv.Delete("/groups/{id}", s.handleDeleteGroup)
 			priv.Post("/groups/{id}/members", s.handleAddGroupMember)
 			priv.Delete("/groups/{id}/members/{memberId}", s.handleRemoveGroupMember)
+			priv.Get("/groups/{id}/effective-members", s.handleListEffectiveGroupMembers)
 
 			// Organizational Units
 			priv.Get("/ous/tree", s.handleOUTree)
@@ -362,6 +364,10 @@ func writeDirError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusRequestEntityTooLarge, "avatar_too_large", err.Error())
 	case errors.Is(err, directory.ErrInvalidEmail):
 		writeError(w, http.StatusBadRequest, "invalid_email", err.Error())
+	case errors.Is(err, directory.ErrInvalidInput):
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	case errors.Is(err, directory.ErrConstraintViolation):
+		writeError(w, http.StatusUnprocessableEntity, "constraint_violation", err.Error())
 	case errors.Is(err, directory.ErrUnsupported):
 		writeError(w, http.StatusNotImplemented, "unsupported", err.Error())
 	default:

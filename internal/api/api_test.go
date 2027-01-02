@@ -25,11 +25,15 @@ import (
 type mockDriver struct {
 	users            map[string]directory.User
 	groups           map[string]directory.Group
+	effectiveMembers map[string][]directory.MemberRef
 	avatars          map[string][]byte
 	pingErr          error
 	supportsTelegram bool
 	schemaRefreshed  bool
 	lastCreateUser   directory.CreateUserInput
+	lastCreateGroup  directory.CreateGroupInput
+	lastUpdateGroup  directory.UpdateGroupInput
+	lastPrimaryGroup string
 }
 
 func (m *mockDriver) Name() string { return "samba-ad" }
@@ -47,6 +51,10 @@ func (m *mockDriver) Capabilities() directory.Capabilities {
 		SupportsMiddleName:   true,
 		SupportsOtherMailbox: true,
 		SupportsRoomNumber:   true,
+		SupportsADGroupTypes: true,
+		SupportsNestedGroups: true,
+		SupportsPrimaryGroup: true,
+		SupportsGroupMail:    true,
 		GroupKinds:           []string{"ad_group"},
 	}
 }
@@ -244,9 +252,17 @@ func (m *mockDriver) DeleteUserAvatar(_ context.Context, dn string) error {
 	return nil
 }
 func (m *mockDriver) ListGroups(_ context.Context, q directory.GroupQuery) (*directory.PageResult[directory.Group], error) {
+	wantCat := directory.NormalizeGroupCategory(q.GroupCategory)
+	wantScope := directory.NormalizeGroupScope(q.GroupScope)
 	out := make([]directory.Group, 0, len(m.groups))
 	for _, g := range m.groups {
 		if !directory.MatchesObjectScope(q.Scope, g.System) {
+			continue
+		}
+		if wantCat != "" && g.GroupCategory != wantCat {
+			continue
+		}
+		if wantScope != "" && g.GroupScope != wantScope {
 			continue
 		}
 		out = append(out, g)
@@ -273,13 +289,53 @@ func (m *mockDriver) GetGroup(_ context.Context, dn string) (*directory.Group, e
 	return &g, nil
 }
 func (m *mockDriver) CreateGroup(_ context.Context, in directory.CreateGroupInput) (*directory.Group, error) {
+	m.lastCreateGroup = in
 	dn := "CN=" + in.Name + "," + in.TargetOU
-	g := directory.Group{DN: dn, ID: directory.EncodeDN(dn), Name: in.Name, Kind: "ad_group", OU: in.TargetOU}
+	cat := directory.NormalizeGroupCategory(in.GroupCategory)
+	if cat == "" {
+		cat = directory.GroupCategorySecurity
+	}
+	sc := directory.NormalizeGroupScope(in.GroupScope)
+	if sc == "" {
+		sc = directory.GroupScopeGlobal
+	}
+	g := directory.Group{
+		DN:            dn,
+		ID:            directory.EncodeDN(dn),
+		Name:          in.Name,
+		Kind:          "ad_group",
+		Description:   in.Description,
+		Mail:          in.Mail,
+		GroupCategory: cat,
+		GroupScope:    sc,
+		OU:            in.TargetOU,
+	}
 	m.groups[dn] = g
 	return &g, nil
 }
-func (m *mockDriver) UpdateGroup(ctx context.Context, dn string, _ directory.UpdateGroupInput) (*directory.Group, error) {
-	return m.GetGroup(ctx, dn)
+func (m *mockDriver) UpdateGroup(_ context.Context, dn string, in directory.UpdateGroupInput) (*directory.Group, error) {
+	m.lastUpdateGroup = in
+	g, ok := m.groups[dn]
+	if !ok {
+		return nil, directory.ErrNotFound
+	}
+	if g.Protected {
+		return nil, directory.ErrProtectedObject
+	}
+	if in.Description != nil {
+		g.Description = *in.Description
+	}
+	if in.Mail != nil {
+		g.Mail = *in.Mail
+	}
+	if in.GroupCategory != nil {
+		g.GroupCategory = directory.NormalizeGroupCategory(*in.GroupCategory)
+	}
+	if in.GroupScope != nil {
+		g.GroupScope = directory.NormalizeGroupScope(*in.GroupScope)
+	}
+	m.groups[dn] = g
+	return &g, nil
 }
 func (m *mockDriver) DeleteGroup(_ context.Context, dn string) error {
 	delete(m.groups, dn)
@@ -287,6 +343,41 @@ func (m *mockDriver) DeleteGroup(_ context.Context, dn string) error {
 }
 func (m *mockDriver) AddGroupMember(context.Context, string, string) error    { return nil }
 func (m *mockDriver) RemoveGroupMember(context.Context, string, string) error { return nil }
+func (m *mockDriver) SetUserPrimaryGroup(_ context.Context, userDN, groupDN string) error {
+	u, ok := m.users[userDN]
+	if !ok {
+		return directory.ErrNotFound
+	}
+	if u.Protected {
+		return directory.ErrProtectedObject
+	}
+	g, ok := m.groups[groupDN]
+	if !ok {
+		return directory.ErrNotFound
+	}
+	if g.GroupCategory == directory.GroupCategoryDistribution || g.GroupScope == directory.GroupScopeDomainLocal {
+		return fmt.Errorf("%w: primary group must be a Global or Universal Security group", directory.ErrConstraintViolation)
+	}
+	m.lastPrimaryGroup = groupDN
+	u.PrimaryGroupID = 1105
+	u.PrimaryGroup = &directory.GroupRef{
+		DN:            g.DN,
+		ID:            g.ID,
+		Name:          g.Name,
+		Kind:          g.Kind,
+		GroupCategory: g.GroupCategory,
+		GroupScope:    g.GroupScope,
+		IsPrimary:     true,
+	}
+	m.users[userDN] = u
+	return nil
+}
+func (m *mockDriver) ListEffectiveGroupMembers(_ context.Context, groupDN string, page, pageSize int) (*directory.PageResult[directory.MemberRef], error) {
+	if _, ok := m.groups[groupDN]; !ok {
+		return nil, directory.ErrNotFound
+	}
+	return directory.Paginate(m.effectiveMembers[groupDN], page, pageSize), nil
+}
 func (m *mockDriver) ListOUTree(context.Context, string) ([]directory.OUNode, error) {
 	return []directory.OUNode{{DN: "DC=lab,DC=local", ID: directory.EncodeDN("DC=lab,DC=local"), Name: "DC=lab,DC=local", IsContainer: true, Protected: true}}, nil
 }

@@ -3,15 +3,35 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { Search, Plus, Shield, UsersRound, X, Sparkles } from 'lucide-react';
-import { api, APIError, hasCap, ObjectScope } from '../api/client';
+import {
+  ADGroupCategory,
+  ADGroupScope,
+  api,
+  APIError,
+  hasCap,
+  ObjectScope,
+  OUNode,
+} from '../api/client';
 import { useAuth } from '../auth/AuthContext';
+import { GroupBadges } from '../components/GroupBadges';
 import { Pagination } from '../components/Pagination';
+import { isValidEmail } from '../utils/fields';
 
 function parseScope(raw: string | null): ObjectScope {
   if (raw === 'all' || raw === 'system' || raw === 'organization') {
     return raw;
   }
   return 'organization';
+}
+
+function flattenOUs(nodes: OUNode[]): OUNode[] {
+  const out: OUNode[] = [];
+  const walk = (n: OUNode) => {
+    out.push(n);
+    n.children?.forEach(walk);
+  };
+  nodes.forEach(walk);
+  return out;
 }
 
 export function GroupsPage() {
@@ -27,6 +47,8 @@ export function GroupsPage() {
 
   const scope = parseScope(searchParams.get('scope'));
   const kindFilter = searchParams.get('kind') ?? '';
+  const categoryFilter = searchParams.get('category') ?? '';
+  const groupScopeFilter = searchParams.get('group_scope') ?? '';
 
   const updateParam = (key: string, value: string, defaultValue = '') => {
     setSearchParams(
@@ -44,46 +66,91 @@ export function GroupsPage() {
     setPage(1);
   };
 
+  const defaultTargetOU = me?.policy.default_group_ou || me?.directory.group_base_dn || '';
   const [name, setName] = useState('');
   const [desc, setDesc] = useState('');
+  const [mail, setMail] = useState('');
+  const [targetOU, setTargetOU] = useState('');
   const [kind, setKind] = useState(me?.capabilities.group_kinds[0] ?? 'ad_group');
+  const [groupCategory, setGroupCategory] = useState<ADGroupCategory>('security');
+  const [groupScope, setGroupScope] = useState<ADGroupScope>('global');
   const [gidNumber, setGidNumber] = useState('');
   const [autoPOSIX, setAutoPOSIX] = useState(true);
   const [err, setErr] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const q = useQuery({
-    queryKey: ['groups', { search, scope, kind: kindFilter, page, pageSize }],
+    queryKey: [
+      'groups',
+      { search, scope, kind: kindFilter, category: categoryFilter, group_scope: groupScopeFilter, page, pageSize },
+    ],
     queryFn: () =>
       api.listGroups({
         search,
         scope,
         kind: kindFilter || undefined,
+        category: categoryFilter || undefined,
+        group_scope: groupScopeFilter || undefined,
         page,
         page_size: pageSize,
       }),
   });
 
+  const ouTreeQ = useQuery({
+    queryKey: ['ouTree'],
+    queryFn: api.ouTree,
+    enabled: modalOpen && Boolean(me?.capabilities.supports_ou_tree),
+  });
+
   if (!me) return null;
 
   const canCreate = hasCap(me.policy, 'groups', 'create');
+  const supportsADGroupTypes = Boolean(me.capabilities.supports_ad_group_types);
+  const supportsGroupMail = Boolean(me.capabilities.supports_group_mail);
+  const allOUs = ouTreeQ.data ? flattenOUs(ouTreeQ.data.tree) : [];
+
+  const openCreateModal = () => {
+    setErr(null);
+    setTargetOU(defaultTargetOU);
+    setGroupCategory('security');
+    setGroupScope('global');
+    setMail('');
+    setModalOpen(true);
+  };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     setErr(null);
+    const trimmedMail = mail.trim();
+    if (supportsGroupMail && trimmedMail && !isValidEmail(trimmedMail)) {
+      setErr(t('users.invalidEmail', { field: t('groups.mail') }));
+      return;
+    }
     setSubmitting(true);
     try {
-      await api.createGroup({
+      const payload: Record<string, unknown> = {
         name,
         description: desc,
         kind,
         auto_allocate_posix: autoPOSIX,
         gid_number: gidNumber ? Number(gidNumber) : null,
-      });
+      };
+      if (targetOU.trim()) {
+        payload.target_ou = targetOU.trim();
+      }
+      if (supportsADGroupTypes) {
+        payload.group_category = groupCategory;
+        payload.group_scope = groupScope;
+      }
+      if (supportsGroupMail && trimmedMail) {
+        payload.mail = trimmedMail;
+      }
+      await api.createGroup(payload);
       await qc.invalidateQueries({ queryKey: ['groups'] });
       setModalOpen(false);
       setName('');
       setDesc('');
+      setMail('');
       setGidNumber('');
     } catch (error) {
       setErr(error instanceof APIError ? error.message : String(error));
@@ -99,7 +166,7 @@ export function GroupsPage() {
         {canCreate && (
           <button
             type="button"
-            onClick={() => setModalOpen(true)}
+            onClick={openCreateModal}
             className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
           >
             <Plus className="h-4 w-4" />
@@ -132,6 +199,32 @@ export function GroupsPage() {
           <option value="all">{t('groups.scopeAll')}</option>
           <option value="system">{t('groups.scopeSystem')}</option>
         </select>
+        {supportsADGroupTypes && (
+          <>
+            <select
+              aria-label={t('groups.category')}
+              value={categoryFilter}
+              onChange={(e) => updateParam('category', e.target.value)}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 focus:border-indigo-500 focus:outline-none"
+            >
+              <option value="">{t('groups.categoryAll')}</option>
+              <option value="security">{t('groups.categorySecurity')}</option>
+              <option value="distribution">{t('groups.categoryDistribution')}</option>
+            </select>
+            <select
+              aria-label={t('groups.adScope')}
+              value={groupScopeFilter}
+              onChange={(e) => updateParam('group_scope', e.target.value)}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 focus:border-indigo-500 focus:outline-none"
+            >
+              <option value="">{t('groups.adScopeAll')}</option>
+              <option value="global">{t('groups.scopeGlobal')}</option>
+              <option value="domain_local">{t('groups.scopeDomainLocal')}</option>
+              <option value="universal">{t('groups.scopeUniversal')}</option>
+              <option value="builtin_local">{t('groups.scopeBuiltinLocal')}</option>
+            </select>
+          </>
+        )}
         {me.capabilities.group_kinds.length > 1 && (
           <select
             aria-label={t('groups.kind')}
@@ -180,7 +273,7 @@ export function GroupsPage() {
                 q.data!.items.map((g) => (
                   <tr key={g.id} className="hover:bg-slate-50/80">
                     <td className="px-4 py-3">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <UsersRound className="h-4 w-4 text-slate-400" />
                         <Link to={`/groups/${g.id}`} className="font-semibold text-indigo-600 hover:underline">
                           {g.name}
@@ -198,9 +291,16 @@ export function GroupsPage() {
                       </div>
                     </td>
                     <td className="px-4 py-3">
-                      <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700">{g.kind}</span>
+                      <GroupBadges
+                        category={g.group_category}
+                        scope={g.group_scope}
+                        fallbackKind={g.kind}
+                      />
                     </td>
-                    <td className="px-4 py-3 text-slate-600">{g.description || '—'}</td>
+                    <td className="px-4 py-3 text-slate-600">
+                      <div>{g.description || '—'}</div>
+                      {g.mail && <div className="font-mono text-xs text-slate-400">{g.mail}</div>}
+                    </td>
                     <td className="px-4 py-3 font-mono text-slate-700">{g.member_count}</td>
                     <td className="px-4 py-3 font-mono text-xs text-slate-500 max-w-xs truncate" title={g.ou}>{g.ou}</td>
                   </tr>
@@ -228,10 +328,10 @@ export function GroupsPage() {
       {/* Create Group Modal */}
       {modalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
-          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-2xl">
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-2xl max-h-[90vh] overflow-y-auto">
             <div className="mb-4 flex items-center justify-between">
               <h2 className="text-lg font-bold text-slate-900">{t('groups.createTitle')}</h2>
-              <button onClick={() => setModalOpen(false)} className="rounded p-1 text-slate-400 hover:bg-slate-100">
+              <button type="button" onClick={() => setModalOpen(false)} className="rounded p-1 text-slate-400 hover:bg-slate-100">
                 <X className="h-4 w-4" />
               </button>
             </div>
@@ -247,6 +347,55 @@ export function GroupsPage() {
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                 />
               </div>
+              {allOUs.length > 0 && (
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700">{t('groups.targetOU')}</label>
+                  <select
+                    aria-label={t('groups.targetOU')}
+                    value={targetOU}
+                    onChange={(e) => setTargetOU(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs"
+                  >
+                    {targetOU && !allOUs.some((o) => o.dn.toLowerCase() === targetOU.toLowerCase()) && (
+                      <option value={targetOU}>{targetOU}</option>
+                    )}
+                    {allOUs.map((o) => (
+                      <option key={o.dn} value={o.dn}>
+                        {o.dn}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              {supportsADGroupTypes && (
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-slate-700">{t('groups.category')}</label>
+                    <select
+                      aria-label={t('groups.category')}
+                      value={groupCategory}
+                      onChange={(e) => setGroupCategory(e.target.value as ADGroupCategory)}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                    >
+                      <option value="security">{t('groups.categorySecurity')}</option>
+                      <option value="distribution">{t('groups.categoryDistribution')}</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-slate-700">{t('groups.adScope')}</label>
+                    <select
+                      aria-label={t('groups.adScope')}
+                      value={groupScope}
+                      onChange={(e) => setGroupScope(e.target.value as ADGroupScope)}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                    >
+                      <option value="global">{t('groups.scopeGlobal')}</option>
+                      <option value="domain_local">{t('groups.scopeDomainLocal')}</option>
+                      <option value="universal">{t('groups.scopeUniversal')}</option>
+                    </select>
+                  </div>
+                </div>
+              )}
               {me.capabilities.group_kinds.length > 1 && (
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-700">{t('groups.kind')}</label>
@@ -259,6 +408,18 @@ export function GroupsPage() {
                       <option key={k} value={k}>{k}</option>
                     ))}
                   </select>
+                </div>
+              )}
+              {supportsGroupMail && (
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-700">{t('groups.mail')}</label>
+                  <input
+                    type="email"
+                    value={mail}
+                    onChange={(e) => setMail(e.target.value)}
+                    placeholder={t('groups.mailPlaceholder')}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
                 </div>
               )}
               <div>

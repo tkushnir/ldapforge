@@ -1082,3 +1082,27 @@ func TestOfficeRoomNumberAndPOSIXOptOut(t *testing.T) {
 		t.Fatalf("UpdateUser(office, roomNumber) failed: u=%+v err=%v", upd, err)
 	}
 }
+
+func TestOpenLDAPRejectsADOnlyGroupOperations(t *testing.T) {
+	ctx := t.Context()
+	dc := newMockOpenLDAPServer(t)
+	drv := newMockOpenLDAPDriver(t, []string{dc.URL()}, config.FailoverModePriority)
+
+	caps := drv.Capabilities()
+	if caps.SupportsADGroupTypes || caps.SupportsNestedGroups || caps.SupportsPrimaryGroup || caps.SupportsGroupMail {
+		t.Fatalf("expected AD-only group capabilities false on OpenLDAP, got %+v", caps)
+	}
+	if err := drv.SetUserPrimaryGroup(ctx, "uid=alice,ou=users,dc=lab,dc=local", "cn=devs,ou=groups,dc=lab,dc=local"); !errors.Is(err, directory.ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported on SetUserPrimaryGroup, got %v", err)
+	}
+	if _, err := drv.ListEffectiveGroupMembers(ctx, "cn=devs,ou=groups,dc=lab,dc=local", 1, 25); !errors.Is(err, directory.ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported on ListEffectiveGroupMembers, got %v", err)
+	}
+	if _, err := drv.CreateGroup(ctx, directory.CreateGroupInput{Name: "adonly", GroupCategory: directory.GroupCategoryDistribution}); !errors.Is(err, directory.ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported creating AD-typed group on OpenLDAP, got %v", err)
+	}
+	cat := directory.GroupCategorySecurity
+	if _, err := drv.UpdateGroup(ctx, "cn=devs,ou=groups,dc=lab,dc=local", directory.UpdateGroupInput{GroupCategory: &cat}); !errors.Is(err, directory.ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported updating AD group category on OpenLDAP, got %v", err)
+	}
+}

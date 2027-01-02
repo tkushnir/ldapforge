@@ -42,7 +42,15 @@ export interface Capabilities {
   supports_middle_name?: boolean;
   supports_other_mailbox?: boolean;
   supports_room_number?: boolean;
+  supports_ad_group_types?: boolean;
+  supports_nested_groups?: boolean;
+  supports_primary_group?: boolean;
+  supports_group_mail?: boolean;
 }
+
+export type ADGroupCategory = 'security' | 'distribution';
+export type ADGroupScope = 'global' | 'domain_local' | 'universal' | 'builtin_local';
+export type MemberObjectType = 'user' | 'group' | 'computer' | 'other';
 
 export interface UIFieldConfig {
   label?: Record<string, string>;
@@ -143,6 +151,9 @@ export interface GroupRef {
   id: string;
   name: string;
   kind?: string;
+  group_category?: ADGroupCategory;
+  group_scope?: ADGroupScope;
+  is_primary?: boolean;
   can_manage_members?: boolean;
 }
 
@@ -152,6 +163,11 @@ export interface MemberRef {
   username: string;
   display_name: string;
   email?: string;
+  object_type?: MemberObjectType;
+  group_category?: ADGroupCategory;
+  group_scope?: ADGroupScope;
+  is_primary?: boolean;
+  is_inherited?: boolean;
 }
 
 export interface User {
@@ -187,6 +203,8 @@ export interface User {
   system?: boolean;
   has_avatar?: boolean;
   avatar_etag?: string;
+  primary_group_id?: number;
+  primary_group?: GroupRef | null;
   groups?: GroupRef[];
   posix?: POSIXUser | null;
 }
@@ -207,6 +225,10 @@ export interface Group {
   sam_account_name?: string;
   kind: string;
   description: string;
+  mail?: string;
+  group_category?: ADGroupCategory;
+  group_scope?: ADGroupScope;
+  group_type_raw?: number;
   ou: string;
   gid_number?: number | null;
   nis_domain?: string;
@@ -215,9 +237,14 @@ export interface Group {
   system?: boolean;
   member_count: number;
   members?: MemberRef[];
+  primary_member_count?: number;
+  primary_members?: MemberRef[];
+  primary_members_truncated?: boolean;
+  member_of?: GroupRef[];
   can_manage_members?: boolean;
   can_update?: boolean;
   can_delete?: boolean;
+  can_move?: boolean;
 }
 
 export type ObjectScope = 'organization' | 'all' | 'system';
@@ -398,13 +425,30 @@ export const api = {
       `/api/v1/users/${encodeURIComponent(userId)}/groups/${encodeURIComponent(groupId)}`,
       { method: 'DELETE' },
     ),
+  setUserPrimaryGroup: (userId: string, groupDN: string) =>
+    apiFetch<User>(`/api/v1/users/${encodeURIComponent(userId)}/primary-group`, {
+      method: 'PUT',
+      body: JSON.stringify({ group_dn: groupDN }),
+    }),
 
-  listGroups: (params: { search?: string; ou?: string; kind?: string; scope?: ObjectScope; assignable?: boolean; page?: number; page_size?: number }) => {
+  listGroups: (params: {
+    search?: string;
+    ou?: string;
+    kind?: string;
+    scope?: ObjectScope;
+    category?: string;
+    group_scope?: string;
+    assignable?: boolean;
+    page?: number;
+    page_size?: number;
+  }) => {
     const sp = new URLSearchParams();
     if (params.search) sp.set('search', params.search);
     if (params.ou) sp.set('ou', params.ou);
     if (params.kind) sp.set('kind', params.kind);
     if (params.scope) sp.set('scope', params.scope);
+    if (params.category) sp.set('category', params.category);
+    if (params.group_scope) sp.set('group_scope', params.group_scope);
     if (params.assignable) sp.set('assignable', 'true');
     if (params.page) sp.set('page', String(params.page));
     if (params.page_size) sp.set('page_size', String(params.page_size));
@@ -415,21 +459,35 @@ export const api = {
     apiFetch<Group>('/api/v1/groups', { method: 'POST', body: JSON.stringify(payload) }),
   updateGroup: (id: string, payload: Record<string, unknown>) =>
     apiFetch<Group>(`/api/v1/groups/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  moveGroup: (id: string, targetOU: string) =>
+    apiFetch<{ dn: string; id: string }>(`/api/v1/groups/${encodeURIComponent(id)}/move`, {
+      method: 'POST',
+      body: JSON.stringify({ target_ou: targetOU }),
+    }),
   deleteGroup: (id: string, confirmName: string) =>
     apiFetch<{ status: string }>(`/api/v1/groups/${encodeURIComponent(id)}`, {
       method: 'DELETE',
       body: JSON.stringify({ confirm_name: confirmName }),
     }),
-  addGroupMember: (groupId: string, userDN: string) =>
+  addGroupMember: (groupId: string, memberDN: string) =>
     apiFetch<{ status: string }>(`/api/v1/groups/${encodeURIComponent(groupId)}/members`, {
       method: 'POST',
-      body: JSON.stringify({ user_dn: userDN }),
+      body: JSON.stringify({ member_dn: memberDN }),
     }),
   removeGroupMember: (groupId: string, memberId: string) =>
     apiFetch<{ status: string }>(
       `/api/v1/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(memberId)}`,
       { method: 'DELETE' },
     ),
+  listEffectiveGroupMembers: (groupId: string, params: { page?: number; page_size?: number } = {}) => {
+    const sp = new URLSearchParams();
+    if (params.page) sp.set('page', String(params.page));
+    if (params.page_size) sp.set('page_size', String(params.page_size));
+    const qs = sp.toString();
+    return apiFetch<PageResult<MemberRef>>(
+      `/api/v1/groups/${encodeURIComponent(groupId)}/effective-members${qs ? `?${qs}` : ''}`,
+    );
+  },
 
   ouTree: () => apiFetch<{ tree: OUNode[] }>('/api/v1/ous/tree'),
   createOU: (parentDN: string, name: string, description: string) =>
