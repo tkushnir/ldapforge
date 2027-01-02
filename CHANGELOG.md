@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2027-01-02
+
+### Added
+- **Advanced Active Directory Group Management (`samba-ad`):**
+  - Added full `groupType` encoding/decoding for AD group categories (**Security** / **Distribution**) and scopes (**Global** / **Domain Local** / **Universal** / **Built-in Local**), with two-step scope+category updates compatible with Samba AD `samldb`, guardrails prohibiting direct `Global ↔ Domain Local` transitions (`422 constraint_violation`), and read-only protection for built-in/protected groups.
+  - Added optional group `mail` attribute support (validated via strict email checks and searchable in `ListGroups`), Target OU selection in the **Create Group** modal, AD category/scope filters and badges on `GroupsPage`, and a **Move to another OU** widget on `GroupDetailPage`.
+  - Added **Nested Group** management: object-type classification of group members (`user`, `group`, `computer`, `other`) with proper navigation links and badges, Active Directory native-mode nesting validation and circular-nesting prevention in `AddGroupMember`, **Member Of (Parent Groups)** display and editing on `GroupDetailPage`, and a new paginated `GET /api/v1/groups/{id}/effective-members` endpoint expanding transitive users (`LDAP_MATCHING_RULE_IN_CHAIN` plus nested `primaryGroupID` members) with `Direct` / `Inherited` / `Primary` badges.
+  - Added Active Directory **`primaryGroupID`** support: automatic `primary_group` resolution by domain SID on `GET /api/v1/users/{id}`, primary-group members section (capped inline with truncation notice and `Primary` badge) on `GroupDetailPage`, primary-group deletion guardrails, and `PUT /api/v1/users/{id}/primary-group` with inline switching in `UserDetailPage` (reusing existing RBAC `users.manage_groups` / `groups.manage_members` permissions and restricting targets to Global/Universal Security groups).
+  - Kept OpenLDAP fully compatible (`groupOfNames` / `posixGroup`), cleanly returning `ErrUnsupported` for AD-only group operations.
+- **Users Page Field Filters, `telephoneNumber` Search & Dynamic Columns:**
+  - Added `telephoneNumber` to the global user search filter in both `samba-ad` and `openldap` drivers.
+  - Added RBAC-aware user field filtering on `GET /api/v1/users` via shorthand query parameters (`department`, `has_other_mailbox`, `has_telephone`, `has_mobile`, `has_mail`, `has_avatar`, `has_telegram`) and repeatable generic expressions (`filter=<field>:<op>[:<value>]` supporting `contains`, `equals`, `present`, `empty`), strictly enforcing `visible_fields` to prevent side-channel probing of hidden attributes.
+  - Added a collapsible **Filters** panel on `UsersPage` with department substring autocomplete (`<datalist>`), presence/absence selectors (honoring custom localized `otherMailbox` labels), a custom attribute condition builder, removable active filter chips, URL query-parameter persistence, auto-revealed table columns for filtered fields, and a **Columns** toggle persisted in `localStorage`.
+
+### Security
+- Upgraded `golang.org/x/crypto` from `v0.55.0` to `v0.56.0` to remediate **CVE-2026-56855** and **CVE-2026-78662**.
+
 ## [0.8.1] - 2027-01-01
 
 ### Changed
